@@ -1,0 +1,55 @@
+# Rust / Cargo build outputs
+/core/target/
+/apps/windows/src-tauri/target/
+**/target/
+**/*.rs.bk
+
+# Node / Web / Tauri frontend
+**/node_modules/
+**/dist/
+**/.vite/
+
+# HarmonyOS / Hvigor / OHPM local caches and build outputs
+# Keep portable project configs (build-profile.json5, oh-package.json5, module.json5)
+/apps/harmony/.hvigor/
+/apps/harmony/oh_modules/
+/apps/harmony/*/oh_modules/
+/apps/harmony/build/
+/apps/harmony/*/build/
+/apps/harmony/local.properties
+/apps/harmony/.idea/
+
+# Signing material, keys, certificates, credentials, pairing secrets (NEVER commit)
+*.p12
+*.cer
+*.p7b
+*.csr
+*.jks
+*.keystore
+*.pem
+*.key
+*.crt
+*.der
+*.pfx
+*.secret
+signing-configs.json5
+.env
+.env.*
+
+# Runtime state, SQLite databases, temp files, test artifacts
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.ztransfer.part*
+.ztransfer-tmp/
+/test-artifacts/
+/bench-artifacts/
+*.log
+
+# OS / Editor clutter
+.DS_Store
+Thumbs.db
+*.swp
+*~

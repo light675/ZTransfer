@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ZTransfer · Windows</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="badge">Z</span>
+      <div>
+        <h1>ZTransfer</h1>
+        <p class="subtitle">本地加密断点续传 · Windows ↔ 原生鸿蒙</p>
+      </div>
+    </div>
+    <div class="status-pill" id="listener-pill">未监听</div>
+  </header>
+
+  <main class="grid">
+    <section class="card">
+      <h2>1. 本机身份与配对</h2>
+      <div class="kv"><span>设备指纹 (SHA-256)</span><code id="fingerprint">加载中...</code></div>
+      <div class="kv"><span>监听地址</span><code id="listen-addr">未启动</code></div>
+      <div class="row">
+        <input id="bind-input" type="text" value="192.168.137.1:47443" placeholder="选定本地网卡 IP:端口" />
+        <button id="btn-start-listener" class="primary">启动 mTLS 监听</button>
+      </div>
+      <div class="row">
+        <button id="btn-gen-qr">生成一次性配对码</button>
+        <button id="btn-plan-net">规划本地直连网络</button>
+      </div>
+      <pre id="qr-output" class="mono-box hidden"></pre>
+      <div class="subform">
+        <h3>确认对端设备指纹</h3>
+        <input id="peer-fp" type="text" placeholder="鸿蒙设备 64 位 SHA-256 指纹" />
+        <div class="row">
+          <input id="peer-session" type="text" placeholder="Session ID" />
+          <input id="peer-nonce" type="text" placeholder="Pairing Nonce" />
+        </div>
+        <button id="btn-pair">绑定已核验设备</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. 接收目录与收件确认</h2>
+      <div class="kv"><span>可用空间</span><strong id="free-space">-</strong></div>
+      <div class="row">
+        <input id="recv-dir-input" type="text" placeholder="接收目录路径" />
+        <button id="btn-save-dir">更新目录</button>
+      </div>
+      <div class="notice">
+        同名或大小写冲突文件默认重命名，绝不静默覆盖；不合法路径与越界数据块会被直接拒绝。
+      </div>
+      <h3>待确认的收件请求</h3>
+      <div id="pending-list" class="list-empty">暂无待确认请求</div>
+    </section>
+
+    <section class="card">
+      <h2>3. 发送到鸿蒙（电脑提供拉取）</h2>
+      <p class="hint">手机主动连接本机 mTLS 服务并拉取分块，支持断线重连与源变更保护。</p>
+      <input id="offer-peer-fp" type="text" placeholder="已配对鸿蒙设备指纹" />
+      <input id="offer-src-path" type="text" placeholder="本地源文件路径（如 D:\Videos\demo.mp4）" />
+      <input id="offer-rel-path" type="text" placeholder="相对文件名（如 demo.mp4）" />
+      <button id="btn-offer" class="primary">发布待拉取文件</button>
+      <div id="offer-result" class="hint"></div>
+    </section>
+
+    <section class="card">
+      <h2>4. 任务列表与断点续传状态</h2>
+      <div class="row">
+        <button id="btn-refresh">刷新任务</button>
+        <button id="btn-close-ap">释放临时 Wi-Fi Direct 网络</button>
+      </div>
+      <div id="transfers-list" class="list-empty">暂无传输任务</div>
+    </section>
+  </main>
+
+  <footer class="footer" id="log-line">准备就绪 · 协议版本 ztransfer/1 · 仅本地加密直连</footer>
+  <script src="app.js"></script>
+</body>
+</html>

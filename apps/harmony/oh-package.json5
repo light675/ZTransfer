@@ -1,0 +1,6 @@
+{
+  "modelVersion": "5.0.0",
+  "description": "ZTransfer HarmonyOS NEXT native client (ArkTS + ArkUI)",
+  "dependencies": {},
+  "devDependencies": {}
+}
