@@ -38,7 +38,7 @@
 |---|---|---|---|
 | Linux 核心与多进程测试 | `./scripts/verify-linux.sh` | **通过** | `cargo fmt --check` 通过；`cargo clippy --offline --all-targets -- -D warnings` 0 警告；`core_suite` 9/9 + `v2_features` 5/5 + `multiprocess_recovery` 8/8 + `ztransfer-ohos-napi` 1/1 共 **23/23 全部通过**；无密钥/签名文件泄漏 |
 | 依赖与许可审计 | `cargo metadata --offline --format-version 1 --manifest-path core/Cargo.toml` | **通过** | 160 个外部 crate，0 个未知许可，0 个纯 Copyleft 许可（见 `docs/dependencies.md`） |
-| 鸿蒙构建（含 Rust N-API 双架构 `.so`） | `./scripts/build-harmony.sh` | **通过（未签名调试构建）** | `libztransfer_napi.so` 仅依赖 `libace_napi.z.so` 与 `libc.so`；`arm64-v8a`（6,187,688 B stripped）与 `x86_64`（6,813,264 B stripped）均成功打入 `apps/harmony/entry/build/default/outputs/default/entry-default-unsigned.hap`（13,147,318 B，SHA-256: `c61f63ddc401c716646200bdd1039fb3b5841f3b38ccef53c2c7fad91478eee6`）；**尚未本地调试签名、未安装、未真机验证** |
+| 鸿蒙构建（含 Rust N-API 双架构 `.so`） | `./scripts/build-harmony.sh` | **通过（未签名调试构建）** | `libztransfer_napi.so` 仅依赖 `libace_napi.z.so` 与 `libc.so`；`arm64-v8a`（6,187,688 B stripped）与 `x86_64`（6,813,264 B stripped）均成功打入 `apps/harmony/entry/build/default/outputs/default/entry-default-unsigned.hap`（SHA-256: `9683f341335e08611878fbd2ae135881b3f7e83f15dbd50b71ebbb4da7eb82b3`）；已移除 `targetSdkVersion` 并绑定 `signingConfig: "default"`（`signingConfigs` 保持 `[]`），兼容 DevEco Studio 自动签名与服务器无签名构建 |
 | Windows 构建 | `powershell -ExecutionPolicy Bypass -File scripts/verify-windows.ps1` | **未执行（受阻：无 Windows 主机）** | 待在本地 Windows 拉取后编译并验证拖拽与界面 |
 | 双端真机互通 | 见 `docs/real-device-test-plan.md` | **未执行（受阻：无真机与本地签名环境）** | 待本地 Windows + 鸿蒙模拟器/真机实测；跨网（情况 2）优化留待局域网真机体验验证后推进 |
 

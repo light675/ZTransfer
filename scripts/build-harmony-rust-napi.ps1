@@ -5,6 +5,18 @@
 $ErrorActionPreference = "Stop"
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 
+function Invoke-Native {
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(Mandatory = $true)][string[]]$Arguments
+    )
+    & $FilePath @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "Command failed (exit code $LASTEXITCODE): $FilePath $($Arguments -join ' ')" -ForegroundColor Red
+        exit $LASTEXITCODE
+    }
+}
+
 $Candidates = @(
     $env:DEVECO_SDK_HOME,
     "C:\Program Files\Huawei\DevEco Studio\sdk",
@@ -21,7 +33,7 @@ if (-not (Test-Path (Join-Path $NdkLlvm "clang.exe"))) {
     throw "OHOS NDK clang.exe not found under $NdkLlvm"
 }
 
-rustup target add aarch64-unknown-linux-ohos x86_64-unknown-linux-ohos
+Invoke-Native "rustup" @("target", "add", "aarch64-unknown-linux-ohos", "x86_64-unknown-linux-ohos")
 
 $LibsOut = Join-Path $RepoRoot "apps\harmony\entry\libs"
 
@@ -36,7 +48,7 @@ function Build-Abi($Target, $Abi, $ClangWrapper) {
     [Environment]::SetEnvironmentVariable("AR_$TargetUnder", $ArPath, "Process")
     [Environment]::SetEnvironmentVariable("CARGO_TARGET_${TargetUpper}_LINKER", $CcPath, "Process")
 
-    cargo build --release --manifest-path "$RepoRoot\core\Cargo.toml" -p ztransfer-ohos-napi --target $Target
+    Invoke-Native "cargo" @("build", "--release", "--manifest-path", "$RepoRoot\core\Cargo.toml", "-p", "ztransfer-ohos-napi", "--target", $Target)
     $OutDir = Join-Path $LibsOut $Abi
     New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
     Copy-Item "$RepoRoot\core\target\$Target\release\libztransfer_napi.so" (Join-Path $OutDir "libztransfer_napi.so") -Force
