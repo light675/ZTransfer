@@ -5,7 +5,7 @@
 //! HarmonyOS (Rust N-API `.so`). Zero duplicated protocol or UI-state logic.
 
 use crate::client::{
-    complete_pin_pairing, initiate_pin_pairing, TransferProgress, ZTransferClient,
+    complete_pin_pairing, initiate_pin_pairing, PullOptions, TransferProgress, ZTransferClient,
 };
 use crate::compression::scan_transfer_inputs;
 use crate::crypto::{now_unix_secs, DeviceIdentity};
@@ -24,16 +24,30 @@ use crate::pake::{
 };
 use crate::protocol::{ConflictPolicy, FileManifest, TransferStatus, DEFAULT_CHUNK_SIZE};
 use crate::server::{start_server, AcceptPolicy, RunningServer, ServerConfig};
-use crate::storage::available_disk_space;
-use crate::store::StateStore;
+use crate::storage::{available_disk_space, build_file_manifest, compute_file_sha256};
+use crate::store::{PullOfferRecord, StateStore};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+enum IncomingDecision {
+    Accept(Option<PathBuf>),
+    Reject,
+}
+
+#[derive(Debug, Clone)]
+struct PendingPullOffer {
+    transfer_id: String,
+    host: String,
+    port: u16,
+    peer_fp: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrustedPeerView {
@@ -99,13 +113,17 @@ pub struct EngineStateSnapshot {
 pub struct ZTransferEngine {
     pub identity: DeviceIdentity,
     pub store: StateStore,
+    rt_handle: tokio::runtime::Handle,
     receive_dir: Arc<RwLock<PathBuf>>,
     nickname: Arc<RwLock<String>>,
     server: RunningServer,
     discovery: LanDiscoveryService,
     pub direct_link: DirectLinkCoordinator,
-    approved_manifests: Arc<Mutex<HashMap<String, bool>>>,
+    approved_manifests: Arc<Mutex<HashMap<String, IncomingDecision>>>,
     pending_incoming: Arc<Mutex<Vec<PendingIncomingTransferView>>>,
+    pending_pull_offers: Arc<Mutex<HashMap<String, PendingPullOffer>>>,
+    seen_pull_offers: Arc<Mutex<HashSet<String>>>,
+    direct_pull_stop: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     active_outbound_pin: Arc<Mutex<Option<ActiveOutboundPin>>>,
     outbound_transfers: Arc<Mutex<HashMap<String, LiveTransferView>>>,
     cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
@@ -122,32 +140,61 @@ impl ZTransferEngine {
         std::fs::create_dir_all(&data_dir).map_err(|e| {
             CoreError::Transport(format!("[step=mkdir_data] {}: {e}", data_dir.display()))
         })?;
-        std::fs::create_dir_all(&receive_dir).map_err(|e| {
-            CoreError::Transport(format!("[step=mkdir_recv] {}: {e}", receive_dir.display()))
-        })?;
-
-        let identity =
-            DeviceIdentity::load_or_generate(&data_dir.join("identity.json"), &initial_nickname)
-                .map_err(|e| CoreError::Transport(format!("[step=identity] {e}")))?;
         let store = StateStore::open(&data_dir.join("state.db"))
             .map_err(|e| CoreError::Transport(format!("[step=sqlite] {e}")))?;
-        let receive_dir_arc = Arc::new(RwLock::new(receive_dir.clone()));
-        let nickname_arc = Arc::new(RwLock::new(identity.display_name.clone()));
 
-        let approved_manifests = Arc::new(Mutex::new(HashMap::<String, bool>::new()));
+        // Restore user-persisted default receive directory (if explicitly configured earlier).
+        let effective_receive_dir = match store.get_setting("receive_dir").ok().flatten() {
+            Some(saved) if !saved.trim().is_empty() => {
+                let p = PathBuf::from(&saved);
+                if std::fs::create_dir_all(&p).is_ok() {
+                    p
+                } else {
+                    receive_dir
+                }
+            }
+            _ => receive_dir,
+        };
+        std::fs::create_dir_all(&effective_receive_dir).map_err(|e| {
+            CoreError::Transport(format!(
+                "[step=mkdir_recv] {}: {e}",
+                effective_receive_dir.display()
+            ))
+        })?;
+
+        let effective_nickname = match store.get_setting("nickname").ok().flatten() {
+            Some(saved) if !saved.trim().is_empty() => saved,
+            _ => initial_nickname,
+        };
+        let initial_visibility = match store.get_setting("visibility").ok().flatten().as_deref() {
+            Some("trusted_only") => VisibilityMode::TrustedOnly,
+            Some("invisible") => VisibilityMode::Invisible,
+            _ => VisibilityMode::Everyone,
+        };
+
+        let mut identity =
+            DeviceIdentity::load_or_generate(&data_dir.join("identity.json"), &effective_nickname)
+                .map_err(|e| CoreError::Transport(format!("[step=identity] {e}")))?;
+        identity.display_name = effective_nickname.clone();
+
+        let receive_dir_arc = Arc::new(RwLock::new(effective_receive_dir.clone()));
+        let nickname_arc = Arc::new(RwLock::new(effective_nickname.clone()));
+
+        let approved_manifests = Arc::new(Mutex::new(HashMap::<String, IncomingDecision>::new()));
         let pending_incoming = Arc::new(Mutex::new(Vec::<PendingIncomingTransferView>::new()));
+        let pending_pull_offers = Arc::new(Mutex::new(HashMap::<String, PendingPullOffer>::new()));
+        let seen_pull_offers = Arc::new(Mutex::new(HashSet::<String>::new()));
 
         let app_clone = approved_manifests.clone();
         let pend_clone = pending_incoming.clone();
         let store_for_cb = store.clone();
-        let policy =
-            AcceptPolicy::Callback(Arc::new(move |manifest: &FileManifest, peer_fp: &str| {
+        let policy = AcceptPolicy::CallbackWithDir(Arc::new(
+            move |manifest: &FileManifest, peer_fp: &str| {
                 let key = format!("{peer_fp}:{}", manifest.file_version_hash);
-                if let Some(&allowed) = app_clone.lock().unwrap().get(&key) {
-                    return if allowed {
-                        Ok(())
-                    } else {
-                        Err("接收方已拒绝此次传输".into())
+                if let Some(decision) = app_clone.lock().unwrap().get(&key).cloned() {
+                    return match decision {
+                        IncomingDecision::Accept(dir) => Ok(dir),
+                        IncomingDecision::Reject => Err("接收方已拒绝此次传输".into()),
                     };
                 }
                 let peer_nick = store_for_cb
@@ -167,11 +214,12 @@ impl ZTransferEngine {
                     });
                 }
                 Err("等待接收方在界面确认接收".into())
-            }));
+            },
+        ));
 
         let server = start_server(ServerConfig {
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-            receive_dir,
+            receive_dir: effective_receive_dir,
             identity: identity.clone(),
             store: store.clone(),
             accept_policy: policy,
@@ -184,8 +232,8 @@ impl ZTransferEngine {
         let discovery = match LanDiscoveryService::start(
             discovery_port,
             DEFAULT_DISCOVERY_MCAST_ADDR,
-            VisibilityMode::Everyone,
-            identity.display_name.clone(),
+            initial_visibility,
+            effective_nickname.clone(),
             listen_port,
             store.clone(),
         )
@@ -195,8 +243,8 @@ impl ZTransferEngine {
             Err(err) => {
                 tracing::warn!("LAN discovery UDP bind failed (degraded mode): {err}");
                 LanDiscoveryService::inactive(
-                    VisibilityMode::Everyone,
-                    identity.display_name.clone(),
+                    initial_visibility,
+                    effective_nickname,
                     listen_port,
                     format!("UDP {discovery_port} 发现服务未启动: {err}"),
                 )
@@ -208,6 +256,7 @@ impl ZTransferEngine {
         Ok(Self {
             identity,
             store,
+            rt_handle: tokio::runtime::Handle::current(),
             receive_dir: receive_dir_arc,
             nickname: nickname_arc,
             server,
@@ -215,6 +264,9 @@ impl ZTransferEngine {
             direct_link,
             approved_manifests,
             pending_incoming,
+            pending_pull_offers,
+            seen_pull_offers,
+            direct_pull_stop: Arc::new(Mutex::new(None)),
             active_outbound_pin: Arc::new(Mutex::new(None)),
             outbound_transfers: Arc::new(Mutex::new(HashMap::new())),
             cancel_flags: Arc::new(Mutex::new(HashMap::new())),
@@ -227,6 +279,12 @@ impl ZTransferEngine {
 
     pub fn set_visibility(&self, mode: VisibilityMode) {
         self.discovery.set_visibility(mode);
+        let raw = match mode {
+            VisibilityMode::Everyone => "everyone",
+            VisibilityMode::TrustedOnly => "trusted_only",
+            VisibilityMode::Invisible => "invisible",
+        };
+        let _ = self.store.set_setting("visibility", raw);
     }
 
     pub fn set_nickname(&self, name: String) {
@@ -234,15 +292,18 @@ impl ZTransferEngine {
         if !trimmed.is_empty() {
             *self.nickname.write().unwrap() = trimmed.clone();
             self.discovery.set_nickname(trimmed.clone());
-            self.server.set_nickname(trimmed);
+            self.server.set_nickname(trimmed.clone());
+            let _ = self.store.set_setting("nickname", &trimmed);
         }
     }
 
     pub fn set_receive_dir(&self, dir: PathBuf) -> Result<u64> {
         std::fs::create_dir_all(&dir)?;
         let free = available_disk_space(&dir)?;
+        let dir_str = dir.to_string_lossy().to_string();
         *self.receive_dir.write().unwrap() = dir.clone();
         self.server.set_receive_dir(dir);
+        let _ = self.store.set_setting("receive_dir", &dir_str);
         Ok(free)
     }
 
@@ -278,14 +339,254 @@ impl ZTransferEngine {
     }
 
     pub fn decide_incoming_transfer(&self, request_id: &str, accept: bool) {
-        self.approved_manifests
-            .lock()
-            .unwrap()
-            .insert(request_id.to_string(), accept);
+        self.decide_incoming_transfer_with_dir(request_id, accept, None);
+    }
+
+    pub fn decide_incoming_transfer_with_dir(
+        &self,
+        request_id: &str,
+        accept: bool,
+        save_dir: Option<PathBuf>,
+    ) {
         self.pending_incoming
             .lock()
             .unwrap()
             .retain(|r| r.request_id != request_id);
+
+        if let Some(pull) = self.pending_pull_offers.lock().unwrap().remove(request_id) {
+            let target_dir = save_dir.unwrap_or_else(|| self.receive_dir.read().unwrap().clone());
+            self.spawn_pull_decision(pull, accept, target_dir);
+            return;
+        }
+
+        let decision = if accept {
+            IncomingDecision::Accept(save_dir)
+        } else {
+            IncomingDecision::Reject
+        };
+        self.approved_manifests
+            .lock()
+            .unwrap()
+            .insert(request_id.to_string(), decision);
+    }
+
+    /// Publish local files/folders as mTLS-authenticated Pull Offers for `receiver_fp`.
+    /// Used when the P2P AP host (e.g. HarmonyOS `192.168.49.1`) sends to a peer behind a
+    /// strict inbound firewall (e.g. Windows Public Network Firewall): the peer connects
+    /// outbound and pulls every file with full SHA-256 verification.
+    pub fn publish_pull_offers(&self, receiver_fp: String, paths: Vec<PathBuf>) -> Result<String> {
+        if paths.is_empty() {
+            return Err(CoreError::InvalidPath("请至少选择一个文件或文件夹".into()));
+        }
+        let prep_id = format!("prep-{}", Uuid::new_v4());
+        let title = if paths.len() == 1 {
+            paths[0]
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("待发送文件")
+                .to_string()
+        } else {
+            format!("{} 个项目", paths.len())
+        };
+        self.outbound_transfers.lock().unwrap().insert(
+            prep_id.clone(),
+            LiveTransferView {
+                transfer_id: prep_id.clone(),
+                direction: "upload".into(),
+                title,
+                committed_bytes: 0,
+                total_bytes: 0,
+                bytes_per_sec: 0.0,
+                compression_saved_bytes: 0,
+                status: "preparing".into(),
+                final_path: None,
+                last_error: None,
+            },
+        );
+
+        let sender_fp = self.identity.fingerprint.clone();
+        let store = self.store.clone();
+        let out_map = self.outbound_transfers.clone();
+        let pid = prep_id.clone();
+
+        self.rt_handle.spawn(async move {
+            let res = tokio::task::spawn_blocking(move || -> Result<()> {
+                let scanned = scan_transfer_inputs(&paths)?;
+                let all_files = scanned
+                    .large_files
+                    .into_iter()
+                    .chain(scanned.small_file_bundles.into_iter().flatten());
+                for file in all_files {
+                    let manifest = build_file_manifest(
+                        &file.source_path,
+                        &file.relative_path,
+                        DEFAULT_CHUNK_SIZE,
+                    )?;
+                    let (_, expected_sha) = compute_file_sha256(&file.source_path)?;
+                    let offer = PullOfferRecord {
+                        transfer_id: Uuid::new_v4().to_string(),
+                        sender_fingerprint: sender_fp.clone(),
+                        receiver_fingerprint: receiver_fp.clone(),
+                        source_path: file.source_path,
+                        manifest,
+                        expected_file_sha256: expected_sha,
+                        status: TransferStatus::Proposed,
+                    };
+                    store.create_pull_offer(&offer)?;
+                }
+                Ok(())
+            })
+            .await;
+
+            match res {
+                Ok(Ok(())) => {
+                    out_map.lock().unwrap().remove(&pid);
+                }
+                Ok(Err(e)) => {
+                    if let Some(v) = out_map.lock().unwrap().get_mut(&pid) {
+                        v.status = "failed".into();
+                        v.last_error = Some(e.to_string());
+                    }
+                }
+                Err(e) => {
+                    if let Some(v) = out_map.lock().unwrap().get_mut(&pid) {
+                        v.status = "failed".into();
+                        v.last_error = Some(format!("准备发送任务失败: {e}"));
+                    }
+                }
+            }
+        });
+
+        Ok(prep_id)
+    }
+
+    /// Start an outbound background poller against a connected direct-link peer (`host:port`)
+    /// so files offered by the peer are pulled outbound (bypassing Windows Public Firewall).
+    pub fn start_direct_pull_watcher(
+        &self,
+        host: String,
+        port: u16,
+        peer_fp: String,
+        peer_nickname: String,
+    ) {
+        self.stop_direct_pull_watcher();
+        let stop = Arc::new(AtomicBool::new(false));
+        *self.direct_pull_stop.lock().unwrap() = Some(stop.clone());
+
+        let identity = self.identity.clone();
+        let store = self.store.clone();
+        let receive_dir = self.receive_dir.clone();
+        let pending_incoming = self.pending_incoming.clone();
+        let pending_pull_offers = self.pending_pull_offers.clone();
+        let seen_pull_offers = self.seen_pull_offers.clone();
+        let cancel_flags = self.cancel_flags.clone();
+
+        self.rt_handle.spawn(async move {
+            let addr: SocketAddr = match format!("{host}:{port}").parse() {
+                Ok(a) => a,
+                Err(_) => return,
+            };
+            while !stop.load(Ordering::SeqCst) {
+                if let Ok(Some(peer)) = store.get_paired_peer(&peer_fp) {
+                    if let Ok(client) = ZTransferClient::new(
+                        addr,
+                        identity.clone(),
+                        peer.peer_fingerprint.clone(),
+                        peer.session_secret,
+                    ) {
+                        if let Ok(offers) = client.list_offers().await {
+                            for offer in offers {
+                                if offer.status != TransferStatus::Proposed {
+                                    continue;
+                                }
+                                let req_id = format!("pull:{}", offer.transfer_id);
+                                {
+                                    let mut seen = seen_pull_offers.lock().unwrap();
+                                    if seen.contains(&req_id) {
+                                        continue;
+                                    }
+                                    seen.insert(req_id.clone());
+                                }
+                                if peer.trusted && peer.auto_accept {
+                                    let target_dir = peer
+                                        .default_save_dir
+                                        .as_deref()
+                                        .filter(|s| !s.trim().is_empty())
+                                        .map(PathBuf::from)
+                                        .unwrap_or_else(|| receive_dir.read().unwrap().clone());
+                                    spawn_pull_execution(
+                                        client.clone(),
+                                        store.clone(),
+                                        cancel_flags.clone(),
+                                        offer.transfer_id.clone(),
+                                        target_dir,
+                                    );
+                                } else {
+                                    pending_pull_offers.lock().unwrap().insert(
+                                        req_id.clone(),
+                                        PendingPullOffer {
+                                            transfer_id: offer.transfer_id.clone(),
+                                            host: host.clone(),
+                                            port,
+                                            peer_fp: peer_fp.clone(),
+                                        },
+                                    );
+                                    let mut q = pending_incoming.lock().unwrap();
+                                    if !q.iter().any(|r| r.request_id == req_id) {
+                                        q.push(PendingIncomingTransferView {
+                                            request_id: req_id,
+                                            peer_fingerprint: peer_fp.clone(),
+                                            peer_nickname: peer_nickname.clone(),
+                                            relative_path: offer.manifest.relative_path.clone(),
+                                            size_bytes: offer.manifest.size_bytes,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+            }
+        });
+    }
+
+    pub fn stop_direct_pull_watcher(&self) {
+        if let Some(prev) = self.direct_pull_stop.lock().unwrap().take() {
+            prev.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn spawn_pull_decision(&self, pull: PendingPullOffer, accept: bool, target_dir: PathBuf) {
+        let identity = self.identity.clone();
+        let store = self.store.clone();
+        let cancel_flags = self.cancel_flags.clone();
+        self.rt_handle.spawn(async move {
+            let addr: SocketAddr = match format!("{}:{}", pull.host, pull.port).parse() {
+                Ok(a) => a,
+                Err(_) => return,
+            };
+            let peer = match store.get_paired_peer(&pull.peer_fp).ok().flatten() {
+                Some(p) => p,
+                None => return,
+            };
+            let client = match ZTransferClient::new(
+                addr,
+                identity,
+                peer.peer_fingerprint,
+                peer.session_secret,
+            ) {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            if !accept {
+                let _ = client
+                    .respond_offer(&pull.transfer_id, false, Some("接收方已拒绝".into()))
+                    .await;
+                return;
+            }
+            spawn_pull_execution(client, store, cancel_flags, pull.transfer_id, target_dir);
+        });
     }
 
     pub fn set_peer_auto_accept(
@@ -575,7 +876,7 @@ impl ZTransferEngine {
         let out_map = self.outbound_transfers.clone();
         let bid = batch_id.clone();
 
-        tokio::spawn(async move {
+        self.rt_handle.spawn(async move {
             let run_res = async {
                 let paths_for_scan = paths.clone();
                 let scanned =
@@ -729,6 +1030,26 @@ impl ZTransferEngine {
             .cloned()
             .collect();
 
+        for offer in self.store.list_all_pull_offers().unwrap_or_default() {
+            let committed = if offer.status == TransferStatus::Completed {
+                offer.manifest.size_bytes
+            } else {
+                0
+            };
+            transfers.push(LiveTransferView {
+                transfer_id: offer.transfer_id,
+                direction: "upload".into(),
+                title: offer.manifest.relative_path,
+                committed_bytes: committed,
+                total_bytes: offer.manifest.size_bytes,
+                bytes_per_sec: 0.0,
+                compression_saved_bytes: 0,
+                status: offer.status.as_str().to_string(),
+                final_path: None,
+                last_error: None,
+            });
+        }
+
         for rec in self.store.list_transfers().unwrap_or_default() {
             transfers.push(LiveTransferView {
                 transfer_id: rec.transfer_id,
@@ -765,9 +1086,45 @@ impl ZTransferEngine {
     }
 
     pub async fn shutdown(self) {
+        self.stop_direct_pull_watcher();
         self.discovery.shutdown().await;
         self.server.shutdown().await;
     }
+}
+
+fn spawn_pull_execution(
+    client: ZTransferClient,
+    store: StateStore,
+    cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    transfer_id: String,
+    target_dir: PathBuf,
+) {
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    cancel_flags
+        .lock()
+        .unwrap()
+        .insert(transfer_id.clone(), cancel_flag.clone());
+    tokio::spawn(async move {
+        let _ = std::fs::create_dir_all(&target_dir);
+        let opts = PullOptions {
+            transfer_id: transfer_id.clone(),
+            receive_dir: target_dir,
+            conflict_policy: ConflictPolicy::Rename,
+            token_ttl_secs: 300,
+            max_retries: 5,
+            cancel_flag,
+            fault_injector: FaultInjector::none(),
+            progress_cb: None,
+        };
+        if let Err(err) = client.pull_file(&store, opts).await {
+            tracing::warn!(%transfer_id, %err, "pull_file failed");
+            let _ = store.update_status(
+                &transfer_id,
+                TransferStatus::PausedCancelled,
+                Some(&err.to_string()),
+            );
+        }
+    });
 }
 
 pub fn format_transfer_status(s: TransferStatus) -> &'static str {

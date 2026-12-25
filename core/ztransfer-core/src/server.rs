@@ -40,9 +40,10 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_rustls::TlsAcceptor;
@@ -50,20 +51,29 @@ use tokio_rustls::TlsAcceptor;
 pub type AcceptDecisionCallback =
     Arc<dyn Fn(&FileManifest, &str) -> std::result::Result<(), String> + Send + Sync>;
 
+pub type AcceptDecisionWithDirCallback =
+    Arc<dyn Fn(&FileManifest, &str) -> std::result::Result<Option<PathBuf>, String> + Send + Sync>;
+
 /// Receiver decision policy for incoming upload proposals.
 #[derive(Clone)]
 pub enum AcceptPolicy {
     AutoAccept,
     RejectAll(String),
     Callback(AcceptDecisionCallback),
+    CallbackWithDir(AcceptDecisionWithDirCallback),
 }
 
 impl AcceptPolicy {
-    fn decide(&self, manifest: &FileManifest, peer_fp: &str) -> std::result::Result<(), String> {
+    fn decide(
+        &self,
+        manifest: &FileManifest,
+        peer_fp: &str,
+    ) -> std::result::Result<Option<PathBuf>, String> {
         match self {
-            Self::AutoAccept => Ok(()),
+            Self::AutoAccept => Ok(None),
             Self::RejectAll(reason) => Err(reason.clone()),
-            Self::Callback(cb) => cb(manifest, peer_fp),
+            Self::Callback(cb) => cb(manifest, peer_fp).map(|()| None),
+            Self::CallbackWithDir(cb) => cb(manifest, peer_fp),
         }
     }
 }
@@ -82,6 +92,7 @@ pub struct ServerConfig {
 #[derive(Clone)]
 struct ServerState {
     receive_dir: Arc<RwLock<PathBuf>>,
+    transfer_save_dirs: Arc<Mutex<HashMap<String, PathBuf>>>,
     identity: DeviceIdentity,
     nickname: Arc<RwLock<String>>,
     store: StateStore,
@@ -135,6 +146,7 @@ pub async fn start_server(config: ServerConfig) -> Result<RunningServer> {
 
     let state = Arc::new(ServerState {
         receive_dir: receive_dir.clone(),
+        transfer_save_dirs: Arc::new(Mutex::new(HashMap::new())),
         identity: config.identity,
         nickname: nickname.clone(),
         store: config.store,
@@ -398,7 +410,16 @@ fn require_auth(
     )
 }
 
-fn effective_receive_dir(state: &ServerState, peer: &PairedPeer) -> PathBuf {
+fn effective_receive_dir(
+    state: &ServerState,
+    peer: &PairedPeer,
+    transfer_or_batch_id: Option<&str>,
+) -> PathBuf {
+    if let Some(id) = transfer_or_batch_id {
+        if let Some(dir) = state.transfer_save_dirs.lock().unwrap().get(id) {
+            return dir.clone();
+        }
+    }
     if peer.trusted && peer.auto_accept {
         if let Some(custom) = &peer.default_save_dir {
             if !custom.trim().is_empty() {
@@ -497,13 +518,24 @@ async fn handle_propose(
 
     // Trusted peer with per-device auto_accept bypasses UI confirmation prompt (while keeping
     // disk-space check, path safety, and non-overwriting rename policy intact!).
+    let mut override_dir: Option<PathBuf> = None;
     if !(peer.trusted && peer.auto_accept) {
-        if let Err(reason) = state.accept_policy.decide(&propose.manifest, peer_fp) {
-            return Err(CoreError::TransferRejected(reason));
+        match state.accept_policy.decide(&propose.manifest, peer_fp) {
+            Ok(dir) => override_dir = dir,
+            Err(reason) => return Err(CoreError::TransferRejected(reason)),
         }
     }
 
-    let recv_dir = effective_receive_dir(&state, peer);
+    if let Some(dir) = override_dir {
+        std::fs::create_dir_all(&dir)?;
+        state
+            .transfer_save_dirs
+            .lock()
+            .unwrap()
+            .insert(propose.transfer_id.clone(), dir);
+    }
+
+    let recv_dir = effective_receive_dir(&state, peer, Some(&propose.transfer_id));
     state
         .fault_injector
         .trigger(FaultPoint::SimulatedDiskFull, None)?;
@@ -688,7 +720,7 @@ async fn handle_put_chunk(
         )));
     }
 
-    let recv_dir = effective_receive_dir(&state, peer);
+    let recv_dir = effective_receive_dir(&state, peer, Some(transfer_id));
     if let Err(err) = state
         .fault_injector
         .trigger(FaultPoint::SimulatedDiskFull, Some(chunk_index))
@@ -859,7 +891,7 @@ async fn handle_finalize(
         return Err(CoreError::TempFileCorrupted(msg));
     }
 
-    let recv_dir = effective_receive_dir(&state, peer);
+    let recv_dir = effective_receive_dir(&state, peer, Some(transfer_id));
     let dest_path = resolve_safe_destination(
         &recv_dir,
         &record.manifest.relative_path,
@@ -883,6 +915,7 @@ async fn handle_finalize(
     state
         .store
         .mark_completed(transfer_id, &dest_path, &actual_sha)?;
+    state.transfer_save_dirs.lock().unwrap().remove(transfer_id);
 
     state
         .fault_injector
@@ -927,12 +960,13 @@ async fn handle_cancel(
         ));
     }
 
-    let recv_dir = effective_receive_dir(&state, peer);
+    let recv_dir = effective_receive_dir(&state, peer, Some(transfer_id));
     let temp_cleaned = if cancel_req.discard_partial && record.status != TransferStatus::Completed {
         state.store.safe_cleanup_temp_file(transfer_id, &recv_dir)?
     } else {
         false
     };
+    state.transfer_save_dirs.lock().unwrap().remove(transfer_id);
     if record.status != TransferStatus::Completed {
         state.store.update_status(
             transfer_id,
@@ -967,7 +1001,6 @@ async fn handle_propose_batch(
         TransferDirection::Upload,
     )?;
 
-    let recv_dir = effective_receive_dir(&state, peer);
     if let Some(existing) = state.store.get_batch(&propose.batch_id)? {
         if existing.peer_fingerprint != peer_fp {
             return Err(CoreError::AuthInvalidOrExpired(
@@ -988,6 +1021,7 @@ async fn handle_propose_batch(
         );
     }
 
+    let mut override_dir: Option<PathBuf> = None;
     if !(peer.trusted && peer.auto_accept) {
         let synthetic_manifest = FileManifest {
             relative_path: propose
@@ -1002,10 +1036,22 @@ async fn handle_propose_batch(
             tail_sha256: String::new(),
             file_version_hash: propose.batch_id.clone(),
         };
-        if let Err(reason) = state.accept_policy.decide(&synthetic_manifest, peer_fp) {
-            return Err(CoreError::TransferRejected(reason));
+        match state.accept_policy.decide(&synthetic_manifest, peer_fp) {
+            Ok(dir) => override_dir = dir,
+            Err(reason) => return Err(CoreError::TransferRejected(reason)),
         }
     }
+
+    if let Some(dir) = override_dir {
+        std::fs::create_dir_all(&dir)?;
+        state
+            .transfer_save_dirs
+            .lock()
+            .unwrap()
+            .insert(propose.batch_id.clone(), dir);
+    }
+
+    let recv_dir = effective_receive_dir(&state, peer, Some(&propose.batch_id));
 
     check_disk_space(&recv_dir, propose.total_bytes)?;
 
@@ -1114,7 +1160,7 @@ async fn handle_put_bundle(
         .await
         .map_err(|e| CoreError::Transport(format!("bundle unpack failed: {e}")))??;
 
-    let recv_dir = effective_receive_dir(&state, peer);
+    let recv_dir = effective_receive_dir(&state, peer, Some(batch_id));
     let orig_root = batch.original_root_folder.clone();
     let resolved_root = batch.resolved_root_folder.clone();
     let files_count = entries.len();

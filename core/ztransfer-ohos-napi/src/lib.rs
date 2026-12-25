@@ -74,6 +74,21 @@ struct AutoAcceptArgs {
 struct DecideTransferArgs {
     request_id: String,
     accept: bool,
+    save_dir: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PublishPullOffersArgs {
+    receiver_fp: String,
+    paths: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct StartDirectPullArgs {
+    host: String,
+    port: u16,
+    peer_fp: String,
+    peer_nickname: String,
 }
 
 #[derive(Deserialize)]
@@ -381,8 +396,46 @@ fn dispatch(cmd: &str, payload_json: &str) -> Result<Value, String> {
             let eng = guard
                 .as_ref()
                 .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
-            eng.decide_incoming_transfer(&args.request_id, args.accept);
+            let _rt = runtime().enter();
+            eng.decide_incoming_transfer_with_dir(
+                &args.request_id,
+                args.accept,
+                args.save_dir.map(PathBuf::from),
+            );
             Ok(json!({ "decided": true }))
+        }
+        "publish_pull_offers" => {
+            let args: PublishPullOffersArgs = serde_json::from_str(payload_json)
+                .map_err(|e| format!("bad publish_pull_offers args: {e}"))?;
+            let guard = engine_slot().lock().unwrap();
+            let eng = guard
+                .as_ref()
+                .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
+            let _rt = runtime().enter();
+            let paths: Vec<PathBuf> = args.paths.into_iter().map(PathBuf::from).collect();
+            let batch_id = eng
+                .publish_pull_offers(args.receiver_fp, paths)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "batch_id": batch_id }))
+        }
+        "start_direct_pull_watcher" => {
+            let args: StartDirectPullArgs = serde_json::from_str(payload_json)
+                .map_err(|e| format!("bad start_direct_pull_watcher args: {e}"))?;
+            let guard = engine_slot().lock().unwrap();
+            let eng = guard
+                .as_ref()
+                .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
+            let _rt = runtime().enter();
+            eng.start_direct_pull_watcher(args.host, args.port, args.peer_fp, args.peer_nickname);
+            Ok(json!({ "watching": true }))
+        }
+        "stop_direct_pull_watcher" => {
+            let guard = engine_slot().lock().unwrap();
+            let eng = guard
+                .as_ref()
+                .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
+            eng.stop_direct_pull_watcher();
+            Ok(json!({ "stopped": true }))
         }
         "set_peer_auto_accept" => {
             let args: AutoAcceptArgs = serde_json::from_str(payload_json)

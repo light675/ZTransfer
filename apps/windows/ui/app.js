@@ -6,6 +6,7 @@ const listen = window.__TAURI__?.event?.listen;
 
 let stagedPaths = [];
 let latestState = null;
+let latestDirectStatus = null;
 
 function fmtBytes(n) {
   if (!Number.isFinite(n) || n < 0) return '-';
@@ -105,9 +106,106 @@ async function sendToBlePeer(peer) {
   }
 }
 
+async function sendToConnectedPeer(peer) {
+  if (!stagedPaths.length) {
+    toast('请先拖入或选择要发送的文件 / 文件夹');
+    return;
+  }
+  try {
+    const trustLongTerm = document.getElementById('chk-trust-outbound').checked;
+    await invoke('send_paths_to_device', {
+      host: peer.host,
+      port: peer.port,
+      targetNickname: peer.nickname,
+      trustedFp: peer.peer_fingerprint || null,
+      paths: stagedPaths,
+      trustLongTerm,
+    });
+    toast(`已通过当前连接向「${peer.nickname}」发起加密传输`);
+    stagedPaths = [];
+    renderStaged();
+    refreshState();
+  } catch (err) {
+    toast(`发送失败：${err}`);
+  }
+}
+
+async function disconnectPeer(peer) {
+  try {
+    await invoke('disconnect_connected_peer', {
+      peerFingerprint: peer.peer_fingerprint,
+      transport: peer.transport,
+    });
+    toast(`已断开与「${peer.nickname}」的连接`);
+    refreshState();
+  } catch (err) {
+    toast(`断开连接失败：${err}`);
+  }
+}
+
+async function sendBatchLan(devs) {
+  if (!stagedPaths.length) {
+    toast('请先拖入或选择要发送的文件 / 文件夹');
+    return;
+  }
+  const trustLongTerm = document.getElementById('chk-trust-outbound').checked;
+  const pathsCopy = [...stagedPaths];
+  let okCount = 0;
+  for (const dev of devs) {
+    try {
+      await invoke('send_paths_to_device', {
+        host: dev.host,
+        port: dev.port,
+        targetNickname: dev.nickname,
+        trustedFp: dev.trusted_fingerprint || null,
+        paths: pathsCopy,
+        trustLongTerm,
+      });
+      okCount += 1;
+    } catch (err) {
+      toast(`向「${dev.nickname}」发起发送失败：${err}`);
+    }
+  }
+  if (okCount > 0) {
+    toast(`已向 ${okCount} 台局域网设备批量发起发送`);
+    stagedPaths = [];
+    renderStaged();
+    window.ZTDeviceLists.clearSelection();
+    refreshState();
+  }
+}
+
+async function sendBatchBleQueue(peers) {
+  if (!stagedPaths.length) {
+    toast('请先拖入或选择要发送的文件 / 文件夹');
+    return;
+  }
+  try {
+    const trustLongTerm = document.getElementById('chk-trust-outbound').checked;
+    const targets = peers.map((p) => ({
+      ble_address: p.ble_address,
+      nickname: p.nickname,
+      trusted_fp: p.trusted_fingerprint || null,
+    }));
+    await invoke('send_paths_via_ble_queue', {
+      targets,
+      paths: stagedPaths,
+      trustLongTerm,
+    });
+    toast(`已启动蓝牙队列群发，共 ${targets.length} 台设备，将按顺序逐台连接发送`);
+    stagedPaths = [];
+    renderStaged();
+    window.ZTDeviceLists.clearSelection();
+    refreshState();
+  } catch (err) {
+    toast(`蓝牙队列群发启动失败：${err}`);
+  }
+}
+
 let lastBleErrorShown = '';
 
 function renderDirectLinkStatus(dl) {
+  latestDirectStatus = dl;
   if (!dl) return;
   const banner = document.getElementById('direct-link-banner');
   const detail = document.getElementById('direct-link-detail');
@@ -140,7 +238,7 @@ function renderState(st) {
     nickEl.value = st.nickname;
   }
   document.getElementById('recv-summary').textContent =
-    `保存到：${st.receive_dir} · 可用空间 ${fmtBytes(st.free_space_bytes)}`;
+    `默认保存目录（永久记住）：${st.receive_dir} · 可用空间 ${fmtBytes(st.free_space_bytes)}`;
   if (st.discovery_warning) {
     toast(`局域网发现警告：${st.discovery_warning}`);
   }
@@ -278,20 +376,45 @@ function renderState(st) {
     card.innerHTML = `
       <div>
         <div><strong>${req.peer_nickname}</strong> 准备发送：<strong>${req.relative_path}</strong>（${fmtBytes(req.size_bytes)}）</div>
-        <div class="hint">将保存至：${st.receive_dir}（同名文件自动重命名，不覆盖）</div>
+        <div class="hint">默认保存至：${st.receive_dir}（同名文件自动重命名，不覆盖）</div>
       </div>
       <div class="btn-row">
-        <button class="primary btn-acc">接收</button>
+        <button class="primary btn-acc">保存到默认目录</button>
+        <button class="btn-save-as">另存为...</button>
         <button class="danger btn-dec">拒绝</button>
       </div>`;
     card.querySelector('.btn-acc').onclick = async () => {
-      await invoke('decide_incoming_transfer', { requestId: req.request_id, accept: true });
+      await invoke('decide_incoming_transfer', {
+        requestId: req.request_id,
+        accept: true,
+        saveDir: null,
+      });
       card.remove();
-      toast(`已确认接收 ${req.relative_path}`);
+      toast(`已确认保存到默认目录：${req.relative_path}`);
       refreshState();
     };
+    card.querySelector('.btn-save-as').onclick = async () => {
+      try {
+        const chosenDir = await invoke('pick_save_as_dir');
+        if (!chosenDir) return;
+        await invoke('decide_incoming_transfer', {
+          requestId: req.request_id,
+          accept: true,
+          saveDir: chosenDir,
+        });
+        card.remove();
+        toast(`已确认另存为至 ${chosenDir}：${req.relative_path}`);
+        refreshState();
+      } catch (err) {
+        toast(`另存为选择失败：${err}`);
+      }
+    };
     card.querySelector('.btn-dec').onclick = async () => {
-      await invoke('decide_incoming_transfer', { requestId: req.request_id, accept: false });
+      await invoke('decide_incoming_transfer', {
+        requestId: req.request_id,
+        accept: false,
+        saveDir: null,
+      });
       card.remove();
       toast(`已拒绝接收 ${req.relative_path}`);
       refreshState();
@@ -299,40 +422,13 @@ function renderState(st) {
     incWrap.appendChild(card);
   }
 
-  // 4) Nearby devices grid (LAN)
-  const devEl = document.getElementById('devices-list');
-  if (!st.nearby_devices.length) {
-    devEl.innerHTML = '<div class="empty-state">暂未发现局域网设备（校园网隔离时请点击下方蓝牙设备临时组网）</div>';
-  } else {
-    devEl.innerHTML = '';
-    for (const dev of st.nearby_devices) {
-      const btn = document.createElement('button');
-      btn.className = 'device-card';
-      btn.innerHTML = `
-        <strong>${dev.nickname}</strong>
-        <span class="${dev.trusted ? 'tag-trusted' : 'tag-new'}">${dev.trusted ? '局域网 · 已信任 · 免输码' : '局域网 · 需 6 位配对码'}</span>`;
-      btn.onclick = () => sendToDevice(dev);
-      devEl.appendChild(btn);
-    }
-  }
-
-  // 4b) Nearby BLE devices grid (Router-less Direct-Link)
-  const bleEl = document.getElementById('ble-devices-list');
-  const bleList = Array.isArray(st.ble_peers) ? st.ble_peers : [];
-  if (!bleList.length) {
-    bleEl.innerHTML = '<div class="empty-state">暂未扫描到附近蓝牙 ZTransfer 设备（请确认双方已打开蓝牙且未设为“不可见”）</div>';
-  } else {
-    bleEl.innerHTML = '';
-    for (const peer of bleList) {
-      const btn = document.createElement('button');
-      btn.className = 'device-card ble-card';
-      btn.innerHTML = `
-        <strong>${peer.nickname}</strong>
-        <span class="${peer.trusted ? 'tag-trusted' : 'tag-ble'}">${peer.trusted ? '蓝牙临时直连 · 已信任' : '蓝牙临时直连 · 6 位码组网'}</span>`;
-      btn.onclick = () => sendToBlePeer(peer);
-      bleEl.appendChild(btn);
-    }
-  }
+  // 4) Modular 3-list view: Connected Devices / LAN Devices / BLE Devices
+  window.ZTDeviceLists.renderAll(st, latestDirectStatus, {
+    onSendConnected: sendToConnectedPeer,
+    onDisconnectPeer: disconnectPeer,
+    onSendLan: sendToDevice,
+    onSendBle: sendToBlePeer,
+  });
 
   // 5) Transfers list
   const txEl = document.getElementById('transfers-list');
@@ -524,6 +620,21 @@ document.getElementById('btn-close-direct-link').onclick = async () => {
   } catch (err) {
     toast(`关闭临时直连失败：${err}`);
   }
+};
+
+document.getElementById('btn-lan-multi').onclick = () => {
+  window.ZTDeviceLists.setMultiMode('lan');
+  if (latestState) renderState(latestState);
+};
+document.getElementById('btn-ble-multi').onclick = () => {
+  window.ZTDeviceLists.setMultiMode('ble');
+  if (latestState) renderState(latestState);
+};
+document.getElementById('btn-lan-batch-send').onclick = () => {
+  sendBatchLan(window.ZTDeviceLists.getSelectedLan());
+};
+document.getElementById('btn-ble-batch-send').onclick = () => {
+  sendBatchBleQueue(window.ZTDeviceLists.getSelectedBle());
 };
 
 // Native Tauri v2 Rust-backed Drag & Drop support for files AND folders!

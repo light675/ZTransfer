@@ -252,6 +252,18 @@ interface BleRoleSwapReplyPayload {
   hosted_creds: DirectApCredentials;
 }
 
+interface PublishPullOffersPayload {
+  receiver_fp: string;
+  paths: string[];
+}
+
+interface StartDirectPullPayload {
+  host: string;
+  port: number;
+  peer_fp: string;
+  peer_nickname: string;
+}
+
 interface NeedsRoleSwapResult {
   needs_role_swap: boolean;
 }
@@ -354,6 +366,29 @@ export class NativeZTransferBridge {
     };
     const res = callNative<BatchIdResult>('start_send_paths', JSON.stringify(payload));
     return res.batch_id;
+  }
+
+  publishPullOffers(receiverFp: string, paths: string[]): string {
+    const payload: PublishPullOffersPayload = {
+      receiver_fp: receiverFp,
+      paths: paths
+    };
+    const res = callNative<BatchIdResult>('publish_pull_offers', JSON.stringify(payload));
+    return res.batch_id;
+  }
+
+  startDirectPullWatcher(host: string, port: number, peerFp: string, peerNickname: string): void {
+    const payload: StartDirectPullPayload = {
+      host: host,
+      port: port,
+      peer_fp: peerFp,
+      peer_nickname: peerNickname
+    };
+    callNative<Object>('start_direct_pull_watcher', JSON.stringify(payload));
+  }
+
+  stopDirectPullWatcher(): void {
+    callNative<Object>('stop_direct_pull_watcher', '{}');
   }
 
   cancelTransfer(transferId: string): void {

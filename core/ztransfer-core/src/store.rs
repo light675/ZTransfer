@@ -182,6 +182,12 @@ impl StateStore {
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
             ",
         )?;
         let _ = conn.execute(
@@ -885,6 +891,44 @@ impl StateStore {
         conn.execute(
             "UPDATE pull_offers SET status = ?1, updated_at = ?2 WHERE transfer_id = ?3",
             params![status.as_str(), now, transfer_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_all_pull_offers(&self) -> Result<Vec<PullOfferRecord>> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT transfer_id, sender_fingerprint, receiver_fingerprint, source_path,
+                    relative_path, size_bytes, mtime_unix_ns, chunk_size, total_chunks,
+                    head_sha256, tail_sha256, file_version_hash, expected_file_sha256, status
+             FROM pull_offers ORDER BY created_at DESC LIMIT 100",
+        )?;
+        let rows = stmt.query_map([], Self::map_offer_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        conn.query_row(
+            "SELECT value FROM app_settings WHERE key = ?1",
+            params![key],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(CoreError::from)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let now = now_unix_secs();
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "INSERT INTO app_settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![key, value, now],
         )?;
         Ok(())
     }

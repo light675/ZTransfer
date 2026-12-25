@@ -347,3 +347,142 @@ fn test_compact_ble_mfr_beacon_zero_connect_discovery_and_privacy() {
     assert!(trusted_seen.trusted);
     assert_eq!(trusted_seen.nickname, "天选6Pro");
 }
+
+#[tokio::test]
+async fn test_persistent_settings_and_direct_pull_with_save_as() {
+    use std::time::Duration;
+    use ztransfer_core::engine::ZTransferEngine;
+
+    let tmp = TempDir::new().unwrap();
+    let sender_data = tmp.path().join("sender_data");
+    let sender_recv = tmp.path().join("sender_recv");
+    let recv_data = tmp.path().join("recv_data");
+    let recv_default_1 = tmp.path().join("recv_default_1");
+    let recv_default_custom = tmp.path().join("recv_default_custom");
+    let recv_save_as = tmp.path().join("recv_save_as");
+
+    // 1) Start receiver engine, change default receive dir & nickname, restart and verify persistence!
+    {
+        let eng = ZTransferEngine::start(
+            recv_data.clone(),
+            recv_default_1.clone(),
+            "InitialWin".into(),
+            0,
+        )
+        .await
+        .unwrap();
+        eng.set_receive_dir(recv_default_custom.clone()).unwrap();
+        eng.set_nickname("MyPersistedWin".into());
+        eng.set_visibility(VisibilityMode::TrustedOnly);
+        eng.shutdown().await;
+    }
+
+    let receiver = ZTransferEngine::start(
+        recv_data.clone(),
+        recv_default_1.clone(),
+        "FallbackNameIgnored".into(),
+        0,
+    )
+    .await
+    .unwrap();
+    let snap = receiver.state_snapshot();
+    assert_eq!(snap.receive_dir, recv_default_custom.to_string_lossy());
+    assert_eq!(snap.nickname, "MyPersistedWin");
+    assert_eq!(snap.visibility, VisibilityMode::TrustedOnly);
+
+    // 2) Boot sender engine & pair both via SQLite (simulating completed BLE SPAKE2 handshake)
+    let sender = ZTransferEngine::start(
+        sender_data.clone(),
+        sender_recv.clone(),
+        "HarmonyPhone".into(),
+        0,
+    )
+    .await
+    .unwrap();
+
+    let shared_secret = [91u8; 32];
+    sender
+        .store
+        .upsert_paired_peer(&PairedPeer {
+            peer_fingerprint: receiver.identity.fingerprint.clone(),
+            display_name: "MyPersistedWin".into(),
+            session_id: "ble-sim".into(),
+            session_secret: shared_secret,
+            paired_at: now_unix_secs(),
+            trusted: false,
+            auto_accept: false,
+            default_save_dir: None,
+        })
+        .unwrap();
+    receiver
+        .store
+        .upsert_paired_peer(&PairedPeer {
+            peer_fingerprint: sender.identity.fingerprint.clone(),
+            display_name: "HarmonyPhone".into(),
+            session_id: "ble-sim".into(),
+            session_secret: shared_secret,
+            paired_at: now_unix_secs(),
+            trusted: false,
+            auto_accept: false,
+            default_save_dir: None,
+        })
+        .unwrap();
+
+    // 3) Sender publishes a file via Pull Offer; Receiver polls outbound and saves via "Save As"!
+    let src_file = tmp.path().join("photo_from_harmony.bin");
+    let payload: Vec<u8> = (0..32768u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&src_file, &payload).unwrap();
+
+    sender
+        .publish_pull_offers(receiver.identity.fingerprint.clone(), vec![src_file])
+        .unwrap();
+
+    receiver.start_direct_pull_watcher(
+        "127.0.0.1".into(),
+        sender.listen_port(),
+        sender.identity.fingerprint.clone(),
+        "HarmonyPhone".into(),
+    );
+
+    // Wait for receiver to detect the pending Pull Offer
+    let mut req_id = String::new();
+    for _ in 0..30 {
+        let s = receiver.state_snapshot();
+        if let Some(inc) = s.pending_incoming_transfers.first() {
+            req_id = inc.request_id.clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(
+        req_id.starts_with("pull:"),
+        "receiver should detect outbound pull offer"
+    );
+
+    // User chooses "另存为..." -> `recv_save_as` (does NOT alter default receive_dir!)
+    receiver.decide_incoming_transfer_with_dir(&req_id, true, Some(recv_save_as.clone()));
+
+    let mut completed = false;
+    for _ in 0..40 {
+        let s = receiver.state_snapshot();
+        if s.transfers
+            .iter()
+            .any(|t| t.status == "completed" && t.title.contains("photo_from_harmony.bin"))
+        {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(completed, "outbound pull transfer must complete");
+    let saved_bytes = std::fs::read(recv_save_as.join("photo_from_harmony.bin")).unwrap();
+    assert_eq!(saved_bytes, payload);
+    // Default receive_dir MUST remain unchanged!
+    assert_eq!(
+        receiver.state_snapshot().receive_dir,
+        recv_default_custom.to_string_lossy()
+    );
+
+    receiver.shutdown().await;
+    sender.shutdown().await;
+}

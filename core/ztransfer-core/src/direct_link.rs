@@ -692,21 +692,20 @@ impl DirectLinkCoordinator {
         let slot = now_unix_secs() / TRUSTED_TAG_SLOT_SECS;
         let sender_trust_tag = compute_trusted_tag(&peer.session_secret, slot);
 
+        self.pending_role_swap.lock().unwrap().insert(
+            session_id.clone(),
+            PendingRoleSwapSession {
+                peer_fingerprint: peer.peer_fingerprint.clone(),
+                session_secret: peer.session_secret,
+            },
+        );
+
         let (role_swap_requested, encrypted_creds) = match hosted_creds {
             Some(creds) => (
                 false,
                 Some(seal_credentials(&peer.session_secret, &session_id, &creds)?),
             ),
-            None => {
-                self.pending_role_swap.lock().unwrap().insert(
-                    session_id.clone(),
-                    PendingRoleSwapSession {
-                        peer_fingerprint: peer.peer_fingerprint.clone(),
-                        session_secret: peer.session_secret,
-                    },
-                );
-                (true, None)
-            }
+            None => (true, None),
         };
 
         Ok(DirectLinkPacket::TrustedDirectOffer {
@@ -964,10 +963,22 @@ impl DirectLinkCoordinator {
                         reply_packet: None,
                     });
                 }
+                let tracked = self.pending_role_swap.lock().unwrap().remove(&session_id);
+                let (peer_fp, peer_nick) = match tracked {
+                    Some(info) => {
+                        let nick = self
+                            .store
+                            .get_paired_peer(&info.peer_fingerprint)?
+                            .map(|p| p.display_name)
+                            .unwrap_or_else(|| "已信任设备".into());
+                        (info.peer_fingerprint, nick)
+                    }
+                    None => (String::new(), "已信任设备".into()),
+                };
                 Ok(DirectLinkAction::WaitOnHostedAp {
                     session_id: session_id.clone(),
-                    peer_fingerprint: String::new(),
-                    peer_nickname: "已信任设备".into(),
+                    peer_fingerprint: peer_fp,
+                    peer_nickname: peer_nick,
                     reply_packet: DirectLinkPacket::TrustedDirectReply {
                         session_id,
                         accepted: true,

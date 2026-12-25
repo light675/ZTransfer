@@ -8,17 +8,19 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod windows_radio;
+mod radio;
 
+use radio::ble_gatt::{
+    initiate_windows_ble_send, refresh_windows_ble_beacon, reject_windows_ble_pairing,
+    submit_windows_ble_pin,
+};
+use radio::send_queue::enqueue_ble_sequential_send;
+use radio::{BleQueueTarget, ConnectedPeerInfo, DirectLinkUiStatus, WindowsRadioController};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::{DragDropEvent, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
-use windows_radio::{
-    initiate_windows_ble_send, refresh_windows_ble_beacon, reject_windows_ble_pairing,
-    submit_windows_ble_pin, DirectLinkUiStatus, WindowsRadioController,
-};
 use ztransfer_core::discovery::{VisibilityMode, DEFAULT_DISCOVERY_PORT};
 use ztransfer_core::engine::{EngineStateSnapshot, ZTransferEngine};
 
@@ -37,40 +39,7 @@ struct DragStateDelta {
 
 #[tauri::command]
 fn get_state(state: State<'_, DesktopState>) -> EngineStateSnapshot {
-    let snap = state.engine.state_snapshot();
-    // If Windows hosted a temporary Wi-Fi Direct AP for a BLE-initiated transfer and the peer
-    // just joined our temporary subnet, start the queued mTLS 1.3 upload automatically.
-    let queued = {
-        let mut r = state.radio.lock().unwrap();
-        if !r.pending_ble_send_paths.is_empty() {
-            let target = snap.nearby_devices.iter().find(|d| {
-                r.pending_ble_peer_fp
-                    .as_deref()
-                    .map(|fp| d.trusted_fingerprint.as_deref() == Some(fp))
-                    .unwrap_or(false)
-                    || r.pending_ble_peer_nick.as_deref() == Some(d.nickname.as_str())
-            });
-            target.map(|dev| {
-                let paths = std::mem::take(&mut r.pending_ble_send_paths);
-                let trust = r.pending_ble_trust_long_term;
-                (dev.clone(), paths, trust)
-            })
-        } else {
-            None
-        }
-    };
-    if let Some((dev, paths, trust)) = queued {
-        let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-        let _ = state.engine.start_send_paths(
-            dev.host,
-            dev.port,
-            dev.nickname,
-            dev.trusted_fingerprint,
-            path_bufs,
-            trust,
-        );
-    }
-    snap
+    state.engine.state_snapshot()
 }
 
 #[tauri::command]
@@ -80,7 +49,26 @@ fn get_direct_link_status(state: State<'_, DesktopState>) -> DirectLinkUiStatus 
 
 #[tauri::command]
 fn close_direct_link(state: State<'_, DesktopState>) -> bool {
+    state.engine.stop_direct_pull_watcher();
     state.radio.lock().unwrap().close_session_network()
+}
+
+#[tauri::command]
+fn disconnect_connected_peer(
+    state: State<'_, DesktopState>,
+    peer_fingerprint: String,
+    transport: String,
+) {
+    if transport == "direct_wifi" {
+        state.engine.stop_direct_pull_watcher();
+        state.radio.lock().unwrap().close_session_network();
+    } else {
+        state
+            .radio
+            .lock()
+            .unwrap()
+            .remove_connected_peer(&peer_fingerprint);
+    }
 }
 
 #[tauri::command]
@@ -101,6 +89,22 @@ fn send_paths_via_ble(
         ble_address,
         target_nickname,
         trusted_fp,
+        paths,
+        trust_long_term,
+    )
+}
+
+#[tauri::command]
+fn send_paths_via_ble_queue(
+    state: State<'_, DesktopState>,
+    targets: Vec<BleQueueTarget>,
+    paths: Vec<String>,
+    trust_long_term: bool,
+) -> Result<(), String> {
+    enqueue_ble_sequential_send(
+        state.radio.clone(),
+        state.engine.clone(),
+        targets,
         paths,
         trust_long_term,
     )
@@ -190,6 +194,24 @@ async fn pick_receive_dir(
 }
 
 #[tauri::command]
+async fn pick_save_as_dir(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let picked = tokio::task::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_title("选择本次文件另存为目录")
+            .blocking_pick_folder()
+    })
+    .await
+    .map_err(|e| format!("打开另存为目录选择器失败: {e}"))?;
+
+    let Some(fp) = picked else {
+        return Ok(None);
+    };
+    let dir = fp.into_path().map_err(|e| format!("无效的目录路径: {e}"))?;
+    Ok(Some(dir.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
 fn set_visibility(state: State<'_, DesktopState>, mode: String) -> Result<(), String> {
     let parsed = VisibilityMode::parse(&mode).ok_or_else(|| format!("无效可见性模式: {mode}"))?;
     state.engine.set_visibility(parsed);
@@ -245,12 +267,22 @@ fn reject_pairing(state: State<'_, DesktopState>, session_id: String) {
 #[tauri::command]
 fn cancel_outbound_pairing(state: State<'_, DesktopState>) {
     state.engine.cancel_outbound_pairing();
+    state.engine.stop_direct_pull_watcher();
     state.radio.lock().unwrap().close_session_network();
 }
 
 #[tauri::command]
-fn decide_incoming_transfer(state: State<'_, DesktopState>, request_id: String, accept: bool) {
-    state.engine.decide_incoming_transfer(&request_id, accept);
+fn decide_incoming_transfer(
+    state: State<'_, DesktopState>,
+    request_id: String,
+    accept: bool,
+    save_dir: Option<String>,
+) {
+    state.engine.decide_incoming_transfer_with_dir(
+        &request_id,
+        accept,
+        save_dir.filter(|s| !s.trim().is_empty()).map(PathBuf::from),
+    );
 }
 
 #[tauri::command]
@@ -285,17 +317,38 @@ fn send_paths_to_device(
     trust_long_term: bool,
 ) -> Result<String, String> {
     let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    state
+    let res = state
         .engine
         .start_send_paths(
-            host,
+            host.clone(),
             port,
-            target_nickname,
-            trusted_fp,
+            target_nickname.clone(),
+            trusted_fp.clone(),
             path_bufs,
             trust_long_term,
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    // Move LAN peer into「已连接设备」list once a transfer is established so it is deduplicated cleanly.
+    {
+        let mut r = state.radio.lock().unwrap();
+        let already_direct = r
+            .ui_status
+            .connected_peers
+            .iter()
+            .any(|p| p.transport == "direct_wifi" && p.host == host && p.port == port);
+        if !already_direct {
+            r.upsert_connected_peer(ConnectedPeerInfo {
+                peer_fingerprint: trusted_fp.unwrap_or_else(|| format!("lan:{host}:{port}")),
+                nickname: target_nickname,
+                transport: "lan".into(),
+                host,
+                port,
+                ssid: String::new(),
+                ble_address: None,
+            });
+        }
+    }
+    Ok(res)
 }
 
 #[tauri::command]
@@ -399,6 +452,7 @@ fn main() {
             }
             WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed => {
                 let state = window.state::<DesktopState>();
+                state.engine.stop_direct_pull_watcher();
                 state.radio.lock().unwrap().close_session_network();
             }
             _ => {}
@@ -407,11 +461,14 @@ fn main() {
             get_state,
             get_direct_link_status,
             close_direct_link,
+            disconnect_connected_peer,
             send_paths_via_ble,
+            send_paths_via_ble_queue,
             drain_drag_state,
             pick_files,
             pick_folders,
             pick_receive_dir,
+            pick_save_as_dir,
             set_visibility,
             set_nickname,
             set_receive_dir,

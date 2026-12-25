@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { common } from '@kit.AbilityKit';
+import { DeviceListsPanel } from '../components/DeviceListsPanel';
 import { pickFilesToSend, PickedFile } from '../storage/FileChunker';
 import {
   acquirePublicDownloadDir,
@@ -10,8 +11,10 @@ import {
   saveSingleMediaViaSaveButton,
   saveStandaloneMediaBatchViaDialog
 } from '../storage/StorageRouter';
+import { BleSendQueue } from '../network/BleSendQueue';
 import {
   ActiveDirectNetworkStatus,
+  ConnectedPeerView,
   DirectLinkManager
 } from '../network/DirectLinkManager';
 import {
@@ -55,8 +58,10 @@ struct Index {
     ssid: '',
     peerNickname: '',
     detail: '',
-    bleDiag: '蓝牙初始化中...'
+    bleDiag: '蓝牙初始化中...',
+    connectedPeers: []
   };
+  @State bleQueueStatus: string = '';
   @State savedGalleryIds: string[] = [];
   @State initError: string = '';
   @State discoveryWarning: string = '';
@@ -64,13 +69,11 @@ struct Index {
 
   private bridge: NativeZTransferBridge = new NativeZTransferBridge();
   private directLink: DirectLinkManager | undefined = undefined;
+  private bleQueue: BleSendQueue = new BleSendQueue();
   private pollTimerId: number = -1;
   private cacheDir: string = '';
   private promptedMediaIds: Set<string> = new Set<string>();
   private mediaDialogBusy: boolean = false;
-  private pendingBleSendPaths: string[] = [];
-  private pendingBlePeerFp: string = '';
-  private pendingBlePeerNick: string = '';
 
   aboutToAppear(): void {
     this.initEngine();
@@ -78,6 +81,7 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.bleQueue.cancel();
     if (this.pollTimerId >= 0) {
       clearInterval(this.pollTimerId);
       this.pollTimerId = -1;
@@ -125,7 +129,6 @@ struct Index {
         }, 1000);
       }
 
-      // Automatically link system File Manager Download/<bundleName>/ folder (no restricted perms)
       this.linkPublicDownloadFolder(false);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -158,13 +161,13 @@ struct Index {
       const snap = this.bridge.getState();
       this.applySnapshot(snap);
       this.checkAndRouteCompletedMedia(snap.transfers);
-      this.maybeTriggerQueuedBleSend(snap.nearby_devices);
     } catch {
       // Ignore transient poll errors before init completes.
     }
   }
 
   private applySnapshot(snap: EngineStateSnapshot): void {
+    this.nickname = snap.nickname;
     this.visibilityMode = snap.visibility;
     this.discoveryWarning = snap.discovery_warning ?? '';
     this.nearbyDevices = snap.nearby_devices;
@@ -176,45 +179,6 @@ struct Index {
     this.transfers = snap.transfers;
   }
 
-  /**
-   * When HarmonyOS hosted a temporary P2P group for a BLE-initiated send and the peer
-   * joins the temporary Wi-Fi subnet, LAN discovery spots the peer immediately and starts
-   * the queued mTLS 1.3 upload automatically!
-   */
-  private maybeTriggerQueuedBleSend(devices: DiscoveredDevice[]): void {
-    if (this.pendingBleSendPaths.length === 0) {
-      return;
-    }
-    const target = devices.find(
-      (d: DiscoveredDevice) =>
-        (this.pendingBlePeerFp.length > 0 && d.trusted_fingerprint === this.pendingBlePeerFp) ||
-        d.nickname === this.pendingBlePeerNick
-    );
-    if (!target) {
-      return;
-    }
-    const paths = [...this.pendingBleSendPaths];
-    this.pendingBleSendPaths = [];
-    try {
-      this.bridge.startSendPaths(
-        target.host,
-        target.port,
-        target.nickname,
-        target.trusted_fingerprint,
-        paths,
-        this.trustAfterPair
-      );
-      this.toastMessage = `对端已接入临时直连热点，正在加密传输给「${target.nickname}」...`;
-    } catch (err) {
-      this.toastMessage = `临时直连发送启动失败：${err instanceof Error ? err.message : String(err)}`;
-    }
-  }
-
-  /**
-   * Option A smart media router:
-   * Automatically routes completed standalone images/videos (not inside folder transfers)
-   * into HarmonyOS Gallery -> 来源相册 -> ZTransfer via `showAssetsCreationDialog`.
-   */
   private checkAndRouteCompletedMedia(transfers: LiveTransferView[]): void {
     if (this.mediaDialogBusy) {
       return;
@@ -285,14 +249,47 @@ struct Index {
     AppStorage.setOrCreate<string[]>('sharedFileUris', []);
   }
 
-  private async sendToDevice(dev: DiscoveredDevice): Promise<void> {
+  private async resolveSelectedPaths(): Promise<string[]> {
     if (this.selectedFiles.length === 0) {
       this.toastMessage = '请先选择文件或从相册/文件管理器分享进来';
-      return;
+      return [];
     }
+    const uris: string[] = this.selectedFiles.map((f: PickedFile) => f.uri);
+    return await resolveUrisToSendablePaths(this.cacheDir, uris);
+  }
+
+  private async sendToConnectedPeer(peer: ConnectedPeerView): Promise<void> {
     try {
-      const uris: string[] = this.selectedFiles.map((f: PickedFile) => f.uri);
-      const localPaths = await resolveUrisToSendablePaths(this.cacheDir, uris);
+      const localPaths = await this.resolveSelectedPaths();
+      if (localPaths.length === 0) {
+        return;
+      }
+      if (peer.transport === 'direct_wifi' && this.directLink) {
+        this.directLink.sendToConnectedDirectPeer(peer, localPaths);
+      } else {
+        this.bridge.startSendPaths(
+          peer.host,
+          peer.port,
+          peer.nickname,
+          peer.peerFingerprint.length > 0 ? peer.peerFingerprint : undefined,
+          localPaths,
+          this.trustAfterPair
+        );
+        this.toastMessage = `已向已连接设备「${peer.nickname}」发起加密传输`;
+      }
+      this.selectedFiles = [];
+      this.refreshState();
+    } catch (err) {
+      this.toastMessage = `发送失败：${String(err)}`;
+    }
+  }
+
+  private async sendToDevice(dev: DiscoveredDevice): Promise<void> {
+    try {
+      const localPaths = await this.resolveSelectedPaths();
+      if (localPaths.length === 0) {
+        return;
+      }
       this.bridge.startSendPaths(
         dev.host,
         dev.port,
@@ -301,6 +298,14 @@ struct Index {
         localPaths,
         this.trustAfterPair
       );
+      if (this.directLink) {
+        this.directLink.registerLanConnectedPeer(
+          dev.host,
+          dev.port,
+          dev.nickname,
+          dev.trusted_fingerprint ?? ''
+        );
+      }
       this.selectedFiles = [];
       this.toastMessage = dev.trusted
         ? `已向已信任设备「${dev.nickname}」发起加密传输`
@@ -311,30 +316,98 @@ struct Index {
     }
   }
 
-  private async sendToBlePeer(peer: BleDiscoveredPeer): Promise<void> {
-    if (this.selectedFiles.length === 0) {
-      this.toastMessage = '请先选择文件或从相册/文件管理器分享进来';
-      return;
+  private async sendToLanBatch(devs: DiscoveredDevice[]): Promise<void> {
+    try {
+      const localPaths = await this.resolveSelectedPaths();
+      if (localPaths.length === 0) {
+        return;
+      }
+      let okCount = 0;
+      for (let i = 0; i < devs.length; i++) {
+        const dev = devs[i];
+        try {
+          this.bridge.startSendPaths(
+            dev.host,
+            dev.port,
+            dev.nickname,
+            dev.trusted_fingerprint,
+            localPaths,
+            this.trustAfterPair
+          );
+          if (this.directLink) {
+            this.directLink.registerLanConnectedPeer(
+              dev.host,
+              dev.port,
+              dev.nickname,
+              dev.trusted_fingerprint ?? ''
+            );
+          }
+          okCount += 1;
+        } catch {
+          // Continue sending to remaining targets
+        }
+      }
+      if (okCount > 0) {
+        this.selectedFiles = [];
+        this.toastMessage = `已向 ${okCount} 台局域网设备批量发起发送`;
+        this.refreshState();
+      }
+    } catch (err) {
+      this.toastMessage = `批量发送失败：${String(err)}`;
     }
+  }
+
+  private async sendToBlePeer(peer: BleDiscoveredPeer): Promise<void> {
     if (!this.directLink) {
       this.toastMessage = '蓝牙直连服务未就绪';
       return;
     }
     try {
-      const uris: string[] = this.selectedFiles.map((f: PickedFile) => f.uri);
-      const localPaths = await resolveUrisToSendablePaths(this.cacheDir, uris);
+      const localPaths = await this.resolveSelectedPaths();
+      if (localPaths.length === 0) {
+        return;
+      }
       const summary = this.selectedFiles.length === 1
         ? this.selectedFiles[0].fileName
         : `${this.selectedFiles.length} 个文件`;
-      this.pendingBleSendPaths = localPaths;
-      this.pendingBlePeerFp = peer.trusted_fingerprint ?? '';
-      this.pendingBlePeerNick = peer.nickname;
       await this.directLink.initiateBleDirectSend(peer, localPaths, summary, this.trustAfterPair);
       this.selectedFiles = [];
       this.refreshState();
     } catch (err) {
-      this.pendingBleSendPaths = [];
       this.toastMessage = `蓝牙临时组网失败：${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
+  private async sendToBleBatch(peers: BleDiscoveredPeer[]): Promise<void> {
+    if (!this.directLink) {
+      this.toastMessage = '蓝牙直连服务未就绪';
+      return;
+    }
+    try {
+      const localPaths = await this.resolveSelectedPaths();
+      if (localPaths.length === 0) {
+        return;
+      }
+      const summary = this.selectedFiles.length === 1
+        ? this.selectedFiles[0].fileName
+        : `${this.selectedFiles.length} 个文件`;
+      this.selectedFiles = [];
+      const dl = this.directLink;
+      await this.bleQueue.runSequential(
+        peers,
+        async (peer: BleDiscoveredPeer) => {
+          await dl.initiateBleDirectSend(peer, localPaths, summary, this.trustAfterPair);
+        },
+        (statusText: string) => {
+          this.bleQueueStatus = statusText;
+          if (statusText.length > 0) {
+            this.toastMessage = statusText;
+          }
+        }
+      );
+      this.refreshState();
+    } catch (err) {
+      this.toastMessage = `蓝牙队列群发失败：${err instanceof Error ? err.message : String(err)}`;
     }
   }
 
@@ -476,7 +549,6 @@ struct Index {
         .borderRadius(12)
         .backgroundColor('#161D26')
 
-        // Prominent top diagnostic error card when native init fails
         if (this.initError.length > 0) {
           Column({ space: 8 }) {
             Text('初始化失败（诊断详情）')
@@ -534,6 +606,8 @@ struct Index {
               .backgroundColor('#3A1D1F')
               .fontColor('#FF7B72')
               .onClick(() => {
+                this.bleQueue.cancel();
+                this.bleQueueStatus = '';
                 if (this.directLink) {
                   this.directLink.teardownTemporaryNetwork();
                 }
@@ -545,7 +619,7 @@ struct Index {
           .backgroundColor('#132A1B')
         }
 
-        // Active Outbound 6-Digit PIN Card (Initiator - both LAN and BLE)
+        // Active Outbound 6-Digit PIN Card
         if (this.activeOutboundPin) {
           Column({ space: 6 }) {
             Text(`请在「${this.activeOutboundPin.target_nickname}」输入 6 位配对码`)
@@ -569,6 +643,8 @@ struct Index {
                 .backgroundColor('#3A1D1F')
                 .fontColor('#FF7B72')
                 .onClick(() => {
+                  this.bleQueue.cancel();
+                  this.bleQueueStatus = '';
                   try {
                     this.bridge.cancelOutboundPairing();
                   } catch {
@@ -577,7 +653,6 @@ struct Index {
                   if (this.directLink) {
                     this.directLink.teardownTemporaryNetwork();
                   }
-                  this.pendingBleSendPaths = [];
                   this.toastMessage = '已取消当前发送请求';
                   this.refreshState();
                 })
@@ -590,7 +665,7 @@ struct Index {
           .backgroundColor('#17263A')
         }
 
-        // Incoming 6-Digit PIN Entry Prompts (Receiver - unified LAN + BLE, single-focus mutual exclusion)
+        // Incoming 6-Digit PIN Entry Prompts
         ForEach(this.pendingPairings, (p: PendingPairingView) => {
           if (this.activeOutboundPin) {
             Column({ space: 8 }) {
@@ -604,6 +679,7 @@ struct Index {
                   .fontSize(12)
                   .backgroundColor('#2F81F7')
                   .onClick(() => {
+                    this.bleQueue.cancel();
                     try {
                       this.bridge.cancelOutboundPairing();
                     } catch {
@@ -612,7 +688,6 @@ struct Index {
                     if (this.directLink) {
                       this.directLink.teardownTemporaryNetwork();
                     }
-                    this.pendingBleSendPaths = [];
                     this.refreshState();
                   })
                 Button('拒绝对方')
@@ -702,7 +777,7 @@ struct Index {
           }
         }, (p: PendingPairingView) => p.session_id)
 
-        // Incoming Transfer Confirmation Cards (Receiver)
+        // Incoming Transfer Confirmation Cards
         ForEach(this.pendingIncoming, (req: PendingIncomingTransferView) => {
           Column({ space: 8 }) {
             Text(`「${req.peer_nickname}」发来：${req.relative_path} (${this.formatBytes(req.size_bytes)})`)
@@ -786,7 +861,7 @@ struct Index {
           .backgroundColor('#161D26')
         }
 
-        // Send File Card (Picker + System Share)
+        // Send File Card
         Column({ space: 10 }) {
           Row({ space: 8 }) {
             Text('发送文件（或从相册/文件管理直接分享）')
@@ -813,7 +888,7 @@ struct Index {
                 const picked = await pickFilesToSend();
                 if (picked.length > 0) {
                   this.selectedFiles = [...this.selectedFiles, ...picked];
-                  this.toastMessage = `已选 ${this.selectedFiles.length} 个文件，点击下方附近设备即可发送`;
+                  this.toastMessage = `已选 ${this.selectedFiles.length} 个文件，点击下方设备即可发送`;
                 }
               } catch (e) {
                 this.toastMessage = `选择文件取消：${String(e)}`;
@@ -842,93 +917,34 @@ struct Index {
         .borderRadius(12)
         .backgroundColor('#161D26')
 
-        // Nearby Devices (LAN + Bluetooth Direct-Link)
-        Column({ space: 8 }) {
-          Text('附近设备（局域网自动发现）')
-            .fontSize(14)
-            .fontWeight(FontWeight.Medium)
-            .fontColor('#EEF3F8')
-            .width('100%')
-          if (this.nearbyDevices.length === 0) {
-            Text('正在局域网搜索附近设备（校园网隔离时请使用下方蓝牙临时直连）...')
-              .fontSize(12)
-              .fontColor('#8B9BB0')
-              .width('100%')
-          }
-          ForEach(this.nearbyDevices, (dev: DiscoveredDevice) => {
-            Row({ space: 10 }) {
-              Column({ space: 3 }) {
-                Text(dev.nickname)
-                  .fontSize(15)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor('#EEF3F8')
-                Text(dev.trusted ? '局域网 · 已长期信任 · 免输 6 位码' : '局域网 · 需 6 位配对码确认')
-                  .fontSize(11)
-                  .fontColor(dev.trusted ? '#56D364' : '#79C0FF')
-              }
-              .layoutWeight(1)
-              .alignItems(HorizontalAlign.Start)
-
-              Button('发送')
-                .fontSize(13)
-                .backgroundColor('#2F81F7')
-                .onClick(() => {
-                  this.sendToDevice(dev);
-                })
+        // Modular 3-List Device Panel (Connected / LAN / BLE + Mutually Exclusive Multi-Select)
+        DeviceListsPanel({
+          connectedPeers: this.directNetStatus.connectedPeers,
+          nearbyDevices: this.nearbyDevices,
+          blePeers: this.blePeers,
+          bleDiag: this.directNetStatus.bleDiag,
+          bleQueueStatus: this.bleQueueStatus,
+          onSendConnected: (peer: ConnectedPeerView) => {
+            this.sendToConnectedPeer(peer);
+          },
+          onDisconnectConnected: (peer: ConnectedPeerView) => {
+            if (this.directLink) {
+              this.directLink.disconnectConnectedPeer(peer);
             }
-            .width('100%')
-            .padding(10)
-            .borderRadius(10)
-            .backgroundColor('#1C2531')
-          }, (dev: DiscoveredDevice) => dev.id)
-
-          Text('附近蓝牙设备（无需局域网 · 自动建临时热点直传）')
-            .fontSize(13)
-            .fontWeight(FontWeight.Medium)
-            .fontColor('#79C0FF')
-            .width('100%')
-            .margin({ top: 6 })
-          Text(`蓝牙状态：${this.directNetStatus.bleDiag}`)
-            .fontSize(11)
-            .fontColor('#8B9BB0')
-            .width('100%')
-          if (this.blePeers.length === 0) {
-            Text('正在扫描附近 ZTransfer 蓝牙信标（请确保双方均已开启蓝牙）...')
-              .fontSize(11)
-              .fontColor('#8B9BB0')
-              .width('100%')
+          },
+          onSendLan: (dev: DiscoveredDevice) => {
+            this.sendToDevice(dev);
+          },
+          onSendLanBatch: (devs: DiscoveredDevice[]) => {
+            this.sendToLanBatch(devs);
+          },
+          onSendBle: (peer: BleDiscoveredPeer) => {
+            this.sendToBlePeer(peer);
+          },
+          onSendBleBatch: (peers: BleDiscoveredPeer[]) => {
+            this.sendToBleBatch(peers);
           }
-          ForEach(this.blePeers, (peer: BleDiscoveredPeer) => {
-            Row({ space: 10 }) {
-              Column({ space: 3 }) {
-                Text(peer.nickname)
-                  .fontSize(15)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor('#EEF3F8')
-                Text(peer.trusted ? '蓝牙临时直连 · 已信任 · 免输码' : '蓝牙临时直连 · 6 位配对码组网')
-                  .fontSize(11)
-                  .fontColor(peer.trusted ? '#56D364' : '#D2A8FF')
-              }
-              .layoutWeight(1)
-              .alignItems(HorizontalAlign.Start)
-
-              Button('直连发送')
-                .fontSize(12)
-                .backgroundColor('#8957E5')
-                .onClick(() => {
-                  this.sendToBlePeer(peer);
-                })
-            }
-            .width('100%')
-            .padding(10)
-            .borderRadius(10)
-            .backgroundColor('#1F1D30')
-          }, (peer: BleDiscoveredPeer) => peer.id)
-        }
-        .width('100%')
-        .padding(12)
-        .borderRadius(12)
-        .backgroundColor('#161D26')
+        })
 
         // Live Transfer Tasks
         Column({ space: 8 }) {

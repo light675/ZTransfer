@@ -2,22 +2,31 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * HarmonyOS NEXT router-less Direct-Link Manager (v0.3.2):
- * - Uses 16-bit Bluetooth Base Service UUID `0xFE74` (`0000fe74-0000-1000-8000-00805f9b34fb`)
- *   so Windows 11's connectable `GattServiceProvider` fits both Service UUID + 22-byte
- *   `ServiceData` beacon into a single 31-byte legacy BLE ADV packet.
- * - Scans with explicit non-empty `ScanFilter`s (`serviceUuid: 0xFE74` + `manufactureId: 0x5A54`)
- *   and decodes BOTH AD type `0x16` (16-bit Service Data from Win11) and `0xFF` (0x5A54 Mfr Data).
- * - Handles `descriptorRead` + `descriptorWrite` (CCCD `0x2902`) on `GattServer` so Windows 11
- *   notification subscription succeeds immediately without timing out.
- * - Uses 20-byte ATT-minimum-safe GATT framing so writes/notifications never fail on 23-byte MTU.
- * - Appends developer trace logs to `${filesDir}/ztransfer-debug.log`.
+ * HarmonyOS NEXT router-less Direct-Link Coordinator (v0.4):
+ * - Modularized across `GattFramer.ets`, `P2pWifiHost.ets`, and `BleSendQueue.ets`.
+ * - Acts as the DHCP-backed Wi-Fi P2P Group Owner (`192.168.49.1`) for BOTH directions
+ *   of Windows <-> HarmonyOS links (via built-in Role-Swap when Windows initiates).
+ * - Uses mTLS Pull Offers (`publishPullOffers`) when HarmonyOS initiates to a peer joining
+ *   HarmonyOS's P2P AP so Windows pulls outbound, completely bypassing Windows Public Firewall!
+ * - Non-blocking `teardownTemporaryNetwork()` prevents ArkUI jank on "关闭直连".
  */
 
 import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit';
-import { ble, constant, wifiManager } from '@kit.ConnectivityKit';
+import { ble, constant } from '@kit.ConnectivityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
-import { util } from '@kit.ArkTS';
+import {
+  BLE_CCCD_UUID,
+  encodeGattFrames,
+  extractZTransferBeaconHex,
+  GattFrameBuffer,
+  hexToArrayBuffer,
+  SAFE_GATT_CHUNK_BYTES,
+  stringToArrayBuffer,
+  ZTRANSFER_BLE_INFO_CHAR_UUID,
+  ZTRANSFER_BLE_MFR_COMPANY_ID,
+  ZTRANSFER_BLE_PAIRING_CHAR_UUID,
+  ZTRANSFER_BLE_SERVICE_UUID
+} from './GattFramer';
 import {
   BleDiscoveredPeer,
   DirectApCredentials,
@@ -25,15 +34,17 @@ import {
   NativeZTransferBridge,
   VisibilityMode
 } from './NativeBridge';
+import { P2pWifiHost } from './P2pWifiHost';
 
-export const ZTRANSFER_BLE_SERVICE_UUID = '0000fe74-0000-1000-8000-00805f9b34fb';
-export const ZTRANSFER_BLE_PAIRING_CHAR_UUID = '7a540002-5a54-4652-8000-00805f9b34fb';
-export const ZTRANSFER_BLE_INFO_CHAR_UUID = '7a540003-5a54-4652-8000-00805f9b34fb';
-export const BLE_CCCD_UUID = '00002902-0000-1000-8000-00805f9b34fb';
-export const ZTRANSFER_BLE_MFR_COMPANY_ID = 0x5A54;
-const ZTRANSFER_BLE_SERVICE_UUID_16_LO = 0x74;
-const ZTRANSFER_BLE_SERVICE_UUID_16_HI = 0xFE;
-const SAFE_GATT_CHUNK_BYTES = 20;
+export interface ConnectedPeerView {
+  peerFingerprint: string;
+  nickname: string;
+  transport: 'direct_wifi' | 'lan';
+  host: string;
+  port: number;
+  ssid: string;
+  bleAddress: string;
+}
 
 export interface ActiveDirectNetworkStatus {
   active: boolean;
@@ -42,129 +53,12 @@ export interface ActiveDirectNetworkStatus {
   peerNickname: string;
   detail: string;
   bleDiag: string;
-}
-
-class GattFrameBuffer {
-  private chunks: Uint8Array[] = [];
-  private expectedLen: number = -1;
-  private totalReceived: number = 0;
-
-  push(data: Uint8Array): string | undefined {
-    if (this.expectedLen < 0) {
-      if (data.byteLength < 4 || data[0] !== 0x5A || data[1] !== 0x54) {
-        const dec = util.TextDecoder.create('utf-8');
-        return dec.decodeToString(data);
-      }
-      this.expectedLen = (data[2] << 8) | data[3];
-      const body = data.slice(4);
-      this.chunks = [body];
-      this.totalReceived = body.byteLength;
-    } else {
-      this.chunks.push(data);
-      this.totalReceived += data.byteLength;
-    }
-
-    if (this.expectedLen >= 0 && this.totalReceived >= this.expectedLen) {
-      const merged = new Uint8Array(this.expectedLen);
-      let pos = 0;
-      for (let i = 0; i < this.chunks.length && pos < this.expectedLen; i++) {
-        const part = this.chunks[i];
-        const copyLen = Math.min(part.byteLength, this.expectedLen - pos);
-        merged.set(part.slice(0, copyLen), pos);
-        pos += copyLen;
-      }
-      this.chunks = [];
-      this.expectedLen = -1;
-      this.totalReceived = 0;
-      const dec = util.TextDecoder.create('utf-8');
-      return dec.decodeToString(merged);
-    }
-    return undefined;
-  }
-}
-
-function encodeGattFrames(jsonText: string, maxChunkBytes: number): ArrayBuffer[] {
-  const enc = new util.TextEncoder();
-  const payload = enc.encodeInto(jsonText);
-  const full = new Uint8Array(4 + payload.byteLength);
-  full[0] = 0x5A;
-  full[1] = 0x54;
-  full[2] = (payload.byteLength >> 8) & 0xFF;
-  full[3] = payload.byteLength & 0xFF;
-  full.set(payload, 4);
-
-  const out: ArrayBuffer[] = [];
-  const step = Math.max(20, maxChunkBytes);
-  for (let offset = 0; offset < full.byteLength; offset += step) {
-    const end = Math.min(full.byteLength, offset + step);
-    const slice = full.slice(offset, end);
-    out.push(slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength));
-  }
-  return out;
-}
-
-function stringToArrayBuffer(text: string): ArrayBuffer {
-  const enc = new util.TextEncoder();
-  const bytes = enc.encodeInto(text);
-  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-}
-
-function hexToArrayBuffer(hexStr: string): ArrayBuffer {
-  const len = Math.floor(hexStr.length / 2);
-  const out = new Uint8Array(len);
-  for (let i = 0; i < len; i++) {
-    out[i] = parseInt(hexStr.slice(i * 2, i * 2 + 2), 16);
-  }
-  return out.buffer;
-}
-
-function bytesToHex(bytes: Uint8Array): string {
-  let out = '';
-  for (let i = 0; i < bytes.byteLength; i++) {
-    const b = bytes[i];
-    out += (b < 16 ? '0' : '') + b.toString(16);
-  }
-  return out;
-}
-
-/**
- * Parse raw BLE AD structures from `ScanResult.data` looking for:
- * - AD Type `0x16` (16-bit Service Data) with UUID `0xFE74` (Windows 11 connectable GattServiceProvider)
- * - AD Type `0xFF` (Manufacturer Specific Data) with Company ID `0x5A54` (HarmonyOS peer)
- */
-function extractZTransferBeaconHex(advRaw: ArrayBuffer): string | undefined {
-  const bytes = new Uint8Array(advRaw);
-  const wantMfrLo = ZTRANSFER_BLE_MFR_COMPANY_ID & 0xFF;
-  const wantMfrHi = (ZTRANSFER_BLE_MFR_COMPANY_ID >> 8) & 0xFF;
-  let i = 0;
-  while (i < bytes.byteLength) {
-    const fieldLen = bytes[i];
-    if (fieldLen === 0 || i + fieldLen >= bytes.byteLength) {
-      break;
-    }
-    const adType = bytes[i + 1];
-    if (adType === 0x16 && fieldLen >= 4) {
-      const uuidLo = bytes[i + 2];
-      const uuidHi = bytes[i + 3];
-      if (uuidLo === ZTRANSFER_BLE_SERVICE_UUID_16_LO && uuidHi === ZTRANSFER_BLE_SERVICE_UUID_16_HI) {
-        const payload = bytes.slice(i + 4, i + 1 + fieldLen);
-        return bytesToHex(payload);
-      }
-    } else if (adType === 0xFF && fieldLen >= 4) {
-      const cidLo = bytes[i + 2];
-      const cidHi = bytes[i + 3];
-      if (cidLo === wantMfrLo && cidHi === wantMfrHi) {
-        const payload = bytes.slice(i + 4, i + 1 + fieldLen);
-        return bytesToHex(payload);
-      }
-    }
-    i += fieldLen + 1;
-  }
-  return undefined;
+  connectedPeers: ConnectedPeerView[];
 }
 
 export class DirectLinkManager {
   private bridge: NativeZTransferBridge;
+  private wifiHost: P2pWifiHost;
   private gattServer: ble.GattServer | undefined = undefined;
   private isAdvertising: boolean = false;
   private isScanning: boolean = false;
@@ -175,8 +69,6 @@ export class DirectLinkManager {
   private lastIngestMs: Map<string, number> = new Map<string, number>();
   private totalBleAdvSeen: number = 0;
   private ztBleAdvSeen: number = 0;
-  private activeCandidateNetId: number = -1;
-  private hostingP2pGroup: boolean = false;
   private onStatusChange: (status: ActiveDirectNetworkStatus, toast?: string, refreshNow?: boolean) => void;
   private status: ActiveDirectNetworkStatus = {
     active: false,
@@ -184,7 +76,8 @@ export class DirectLinkManager {
     ssid: '',
     peerNickname: '',
     detail: '',
-    bleDiag: '蓝牙初始化中...'
+    bleDiag: '蓝牙初始化中...',
+    connectedPeers: []
   };
 
   constructor(
@@ -193,6 +86,7 @@ export class DirectLinkManager {
   ) {
     this.bridge = bridge;
     this.onStatusChange = onStatusChange;
+    this.wifiHost = new P2pWifiHost(bridge, (msg: string) => this.debugLog(msg));
   }
 
   getStatus(): ActiveDirectNetworkStatus {
@@ -221,6 +115,76 @@ export class DirectLinkManager {
     this.onStatusChange(next, toast, refreshNow);
   }
 
+  private upsertConnectedPeer(peer: ConnectedPeerView): ConnectedPeerView[] {
+    const list: ConnectedPeerView[] = [];
+    let replaced = false;
+    for (let i = 0; i < this.status.connectedPeers.length; i++) {
+      const cur = this.status.connectedPeers[i];
+      const sameFp = peer.peerFingerprint.length > 0 && cur.peerFingerprint === peer.peerFingerprint;
+      const sameHost = peer.host.length > 0 && cur.host === peer.host && cur.port === peer.port;
+      if (sameFp || sameHost) {
+        list.push(peer);
+        replaced = true;
+      } else {
+        list.push(cur);
+      }
+    }
+    if (!replaced) {
+      list.push(peer);
+    }
+    return list;
+  }
+
+  registerLanConnectedPeer(host: string, port: number, nickname: string, peerFp: string): void {
+    const alreadyDirect = this.status.connectedPeers.some(
+      (p: ConnectedPeerView) => p.transport === 'direct_wifi' && (p.peerFingerprint === peerFp || host.startsWith('192.168.49.'))
+    );
+    if (alreadyDirect) {
+      return;
+    }
+    const nextPeers = this.upsertConnectedPeer({
+      peerFingerprint: peerFp.length > 0 ? peerFp : `lan:${host}:${port}`,
+      nickname: nickname,
+      transport: 'lan',
+      host: host,
+      port: port,
+      ssid: '',
+      bleAddress: ''
+    });
+    this.emitStatus({
+      active: this.status.active,
+      role: this.status.role,
+      ssid: this.status.ssid,
+      peerNickname: this.status.peerNickname,
+      detail: this.status.detail,
+      bleDiag: this.status.bleDiag,
+      connectedPeers: nextPeers
+    });
+  }
+
+  disconnectConnectedPeer(peer: ConnectedPeerView): void {
+    if (peer.transport === 'direct_wifi') {
+      this.teardownTemporaryNetwork();
+      return;
+    }
+    const remaining = this.status.connectedPeers.filter(
+      (p: ConnectedPeerView) =>
+        !(p.transport === peer.transport && p.peerFingerprint === peer.peerFingerprint && p.host === peer.host)
+    );
+    this.emitStatus(
+      {
+        active: this.status.active,
+        role: this.status.role,
+        ssid: this.status.ssid,
+        peerNickname: this.status.peerNickname,
+        detail: this.status.detail,
+        bleDiag: this.status.bleDiag,
+        connectedPeers: remaining
+      },
+      `已断开与「${peer.nickname}」的连接`
+    );
+  }
+
   private updateDiag(diag: string): void {
     this.emitStatus({
       active: this.status.active,
@@ -228,7 +192,8 @@ export class DirectLinkManager {
       ssid: this.status.ssid,
       peerNickname: this.status.peerNickname,
       detail: this.status.detail,
-      bleDiag: diag
+      bleDiag: diag,
+      connectedPeers: this.status.connectedPeers
     });
   }
 
@@ -412,9 +377,7 @@ export class DirectLinkManager {
     };
     server.addService(svc);
 
-    // Respond immediately to CCCD descriptor reads/writes so Windows Notify subscription succeeds!
     server.on('descriptorRead', (req: ble.DescriptorReadRequest) => {
-      this.debugLog(`descriptorRead dev=${req.deviceId} uuid=${req.descriptorUuid}`);
       const rsp: ble.ServerResponse = {
         deviceId: req.deviceId,
         transId: req.transId,
@@ -430,7 +393,6 @@ export class DirectLinkManager {
     });
 
     server.on('descriptorWrite', (req: ble.DescriptorWriteRequest) => {
-      this.debugLog(`descriptorWrite dev=${req.deviceId} uuid=${req.descriptorUuid} needRsp=${req.needRsp}`);
       if (req.needRsp) {
         const ack: ble.ServerResponse = {
           deviceId: req.deviceId,
@@ -448,7 +410,6 @@ export class DirectLinkManager {
     });
 
     server.on('characteristicRead', (req: ble.CharacteristicReadRequest) => {
-      this.debugLog(`characteristicRead dev=${req.deviceId} uuid=${req.characteristicUuid}`);
       let body = '{}';
       if (req.characteristicUuid.toLowerCase() === ZTRANSFER_BLE_INFO_CHAR_UUID) {
         try {
@@ -468,14 +429,11 @@ export class DirectLinkManager {
       try {
         server.sendResponse(rsp);
       } catch {
-        // Ignore disconnected client
+        // Ignore
       }
     });
 
     server.on('characteristicWrite', (req: ble.CharacteristicWriteRequest) => {
-      this.debugLog(
-        `characteristicWrite dev=${req.deviceId} uuid=${req.characteristicUuid} bytes=${req.value.byteLength} needRsp=${req.needRsp}`
-      );
       if (req.needRsp) {
         const ack: ble.ServerResponse = {
           deviceId: req.deviceId,
@@ -500,7 +458,7 @@ export class DirectLinkManager {
       }
       const completeJson = buf.push(new Uint8Array(req.value));
       if (completeJson) {
-        this.debugLog(`assembled complete BLE JSON (${completeJson.length} chars) from ${req.deviceId}`);
+        this.debugLog(`assembled inbound BLE JSON (${completeJson.length} chars) from ${req.deviceId}`);
         this.handleInboundBlePacket(req.deviceId, completeJson);
       }
     });
@@ -534,7 +492,6 @@ export class DirectLinkManager {
         try {
           const peer = this.bridge.bleIngestMfrBeacon(beaconHex, r.deviceId, r.rssi);
           if (peer) {
-            this.debugLog(`discovered BLE peer nick=${peer.nickname} addr=${r.deviceId} rssi=${r.rssi}`);
             changed = true;
           }
         } catch (err) {
@@ -558,9 +515,7 @@ export class DirectLinkManager {
     };
     try {
       ble.startBLEScan([svcFilter, mfrFilter], scanOpts);
-      this.debugLog('startBLEScan([svcFilter, mfrFilter]) ok');
-    } catch (err) {
-      this.debugLog(`dual-filter scan failed (${String(err)}), retrying with svcFilter only`);
+    } catch {
       ble.startBLEScan([svcFilter], scanOpts);
     }
     this.isScanning = true;
@@ -650,20 +605,100 @@ export class DirectLinkManager {
         this.sessionDeviceMap.set(action.pending.session_id, deviceId);
         this.emitStatus(
           this.status,
-          `收到「${action.pending.initiator_nickname}」的蓝牙临时直连请求，请输入 6 位配对码`,
+          `收到「${action.pending.initiator_nickname}」的蓝牙直连请求，请输入 6 位配对码`,
           true
         );
       } else if (action.action === 'host_temporary_ap_for_peer' && action.session_id) {
-        const creds = await this.startTemporaryP2pGroup('receiver_hosts', action.peer_nickname ?? '对端设备');
-        if (creds) {
-          const reply = this.bridge.bleBuildRoleSwapReply(action.session_id, creds);
-          await this.notifyPacketToGattClient(deviceId, reply);
-        }
+        // Trusted peer requested Role-Swap -> HarmonyOS hosts DHCP-backed P2P AP!
+        const peerNick = action.peer_nickname ?? '已信任设备';
+        const creds = await this.wifiHost.ensureTemporaryP2pGroup('receiver_hosts');
+        const nextPeers = this.upsertConnectedPeer({
+          peerFingerprint: action.peer_fingerprint ?? '',
+          nickname: peerNick,
+          transport: 'direct_wifi',
+          host: creds.host_ip,
+          port: creds.https_port,
+          ssid: creds.ssid,
+          bleAddress: deviceId
+        });
+        this.emitStatus(
+          {
+            active: true,
+            role: 'hosting_p2p',
+            ssid: creds.ssid,
+            peerNickname: peerNick,
+            detail: `本机已建立临时直连热点 ${creds.ssid}，等待「${peerNick}」接入发送`,
+            bleDiag: this.status.bleDiag,
+            connectedPeers: nextPeers
+          },
+          `已为「${peerNick}」开启临时直连热点 ${creds.ssid}`,
+          true
+        );
+        const reply = this.bridge.bleBuildRoleSwapReply(action.session_id, creds);
+        await this.notifyPacketToGattClient(deviceId, reply);
+      } else if (action.action === 'wait_on_hosted_ap') {
+        // Windows initiator finished Role-Swap PIN commit -> move Windows into Connected Devices!
+        const peerNick = action.peer_nickname ?? '对端设备';
+        const peerFp = action.peer_fingerprint ?? '';
+        const ssid = this.wifiHost.getActiveSsid();
+        const nextPeers = this.upsertConnectedPeer({
+          peerFingerprint: peerFp,
+          nickname: peerNick,
+          transport: 'direct_wifi',
+          host: '192.168.49.1',
+          port: 0,
+          ssid: ssid,
+          bleAddress: deviceId
+        });
+        this.emitStatus(
+          {
+            active: true,
+            role: 'hosting_p2p',
+            ssid: ssid,
+            peerNickname: peerNick,
+            detail: `已与「${peerNick}」完成加密直连 (${ssid})`,
+            bleDiag: this.status.bleDiag,
+            connectedPeers: nextPeers
+          },
+          `配对成功！「${peerNick}」正在接入临时热点并传输文件...`,
+          true
+        );
       } else if (action.action === 'join_peer_ap' && action.creds) {
         if (action.reply_packet) {
           await this.notifyPacketToGattClient(deviceId, action.reply_packet);
         }
-        await this.joinTemporaryCandidateWifi(action.creds, action.peer_nickname ?? '对端设备');
+        await this.wifiHost.joinCandidateWifi(action.creds);
+        const peerNick = action.peer_nickname ?? '对端设备';
+        const nextPeers = this.upsertConnectedPeer({
+          peerFingerprint: action.peer_fingerprint ?? '',
+          nickname: peerNick,
+          transport: 'direct_wifi',
+          host: action.creds.host_ip,
+          port: action.creds.https_port,
+          ssid: action.creds.ssid,
+          bleAddress: deviceId
+        });
+        this.emitStatus(
+          {
+            active: true,
+            role: 'joined_candidate',
+            ssid: action.creds.ssid,
+            peerNickname: peerNick,
+            detail: `正在接入「${peerNick}」的临时热点 ${action.creds.ssid}（请在系统弹窗点允许）`,
+            bleDiag: this.status.bleDiag,
+            connectedPeers: nextPeers
+          },
+          `正在接入临时热点 ${action.creds.ssid}，请在系统提示中点允许`,
+          true
+        );
+        if (action.peer_fingerprint && action.peer_fingerprint.length > 0) {
+          this.bridge.startDirectPullWatcher(
+            action.creds.host_ip,
+            action.creds.https_port,
+            action.peer_fingerprint,
+            peerNick
+          );
+        }
       } else if (action.action === 'failed') {
         this.emitStatus(this.status, `蓝牙直连握手失败：${action.reason ?? '未知错误'}`, true);
       }
@@ -680,7 +715,19 @@ export class DirectLinkManager {
     }
     let roleSwapCreds: DirectApCredentials | undefined = undefined;
     if (this.bridge.bleNeedsRoleSwap(sessionId)) {
-      roleSwapCreds = await this.startTemporaryP2pGroup('receiver_hosts', '发起端设备');
+      roleSwapCreds = await this.wifiHost.ensureTemporaryP2pGroup('receiver_hosts');
+      this.emitStatus(
+        {
+          active: true,
+          role: 'hosting_p2p',
+          ssid: roleSwapCreds.ssid,
+          peerNickname: '发起端设备',
+          detail: `本机已建立临时直连热点 ${roleSwapCreds.ssid}，等待发起端接入`,
+          bleDiag: this.status.bleDiag,
+          connectedPeers: this.status.connectedPeers
+        },
+        `已开启临时直连热点 ${roleSwapCreds.ssid}`
+      );
     }
     const respPacket = this.bridge.bleSubmitReceiverPin(sessionId, pin, trustLongTerm, roleSwapCreds);
     await this.notifyPacketToGattClient(deviceId, respPacket);
@@ -700,6 +747,13 @@ export class DirectLinkManager {
     }
   }
 
+  /**
+   * HarmonyOS initiates BLE direct-link send:
+   * 1. Creates DHCP-backed Wi-Fi P2P group (`192.168.49.1`).
+   * 2. Completes SPAKE2 6-digit PIN or Trusted handshake over BLE GATT.
+   * 3. Immediately publishes mTLS Pull Offers (`publishPullOffers`) bound to `action.peer_fingerprint`
+   *    so Windows joins the AP and pulls outbound (zero Windows Firewall block, zero nickname mismatch!).
+   */
   async initiateBleDirectSend(
     peer: BleDiscoveredPeer,
     localPaths: string[],
@@ -708,7 +762,19 @@ export class DirectLinkManager {
   ): Promise<void> {
     let hostedCreds: DirectApCredentials | undefined = undefined;
     try {
-      hostedCreds = await this.startTemporaryP2pGroup('initiator_hosts', peer.nickname);
+      hostedCreds = await this.wifiHost.ensureTemporaryP2pGroup('initiator_hosts');
+      this.emitStatus(
+        {
+          active: true,
+          role: 'hosting_p2p',
+          ssid: hostedCreds.ssid,
+          peerNickname: peer.nickname,
+          detail: `本机已建立临时直连热点 ${hostedCreds.ssid}，等待「${peer.nickname}」配对接入`,
+          bleDiag: this.status.bleDiag,
+          connectedPeers: this.status.connectedPeers
+        },
+        `已开启临时直连热点 ${hostedCreds.ssid}`
+      );
     } catch (err) {
       this.debugLog(`createGroup failed (${String(err)}), requesting role-swap`);
       hostedCreds = undefined;
@@ -730,6 +796,30 @@ export class DirectLinkManager {
     }
 
     await this.exchangeOverBleClient(peer, outboundPacket, localPaths, trustLongTerm);
+  }
+
+  /**
+   * Send additional files to an already-connected direct-link peer without re-pairing!
+   */
+  sendToConnectedDirectPeer(peer: ConnectedPeerView, localPaths: string[]): void {
+    if (this.status.role === 'hosting_p2p' && peer.peerFingerprint.length > 0) {
+      this.bridge.publishPullOffers(peer.peerFingerprint, localPaths);
+      this.emitStatus(
+        this.status,
+        `已通过当前直连热点向「${peer.nickname}」推送 ${localPaths.length} 个文件，等待对端接收...`,
+        true
+      );
+    } else if (peer.host.length > 0 && peer.port > 0) {
+      this.bridge.startSendPaths(
+        peer.host,
+        peer.port,
+        peer.nickname,
+        peer.peerFingerprint.length > 0 ? peer.peerFingerprint : undefined,
+        localPaths,
+        true
+      );
+      this.emitStatus(this.status, `正在向已连接设备「${peer.nickname}」加密发送...`, true);
+    }
   }
 
   private async exchangeOverBleClient(
@@ -800,27 +890,84 @@ export class DirectLinkManager {
   ): Promise<void> {
     try {
       const action = this.bridge.bleHandlePacket(replyJson);
-      this.debugLog(`client reply action=${action.action}`);
+      this.debugLog(`client reply action=${action.action} fp=${action.peer_fingerprint ?? ''}`);
       if (action.action === 'send_packet' && action.packet) {
         await this.writeFramedPacket(client, pairChar, action.packet);
       } else if (action.action === 'wait_on_hosted_ap' && action.reply_packet) {
+        // 1) Publish mTLS Pull Offers FIRST before sending commit so they are ready the instant Windows connects!
+        const targetFp = action.peer_fingerprint && action.peer_fingerprint.length > 0
+          ? action.peer_fingerprint
+          : (peer.trusted_fingerprint ?? '');
+        const targetNick = action.peer_nickname && action.peer_nickname.length > 0
+          ? action.peer_nickname
+          : peer.nickname;
+        if (targetFp.length > 0 && localPaths.length > 0) {
+          this.bridge.publishPullOffers(targetFp, localPaths);
+          this.debugLog(`published ${localPaths.length} pull offer(s) for peer_fp=${targetFp.slice(0, 12)}`);
+        }
+        // 2) Send final BLE commit packet containing encrypted AP credentials
         await this.writeFramedPacket(client, pairChar, action.reply_packet);
+        // 3) Move peer into Connected Devices list immediately
+        const ssid = this.wifiHost.getActiveSsid();
+        const nextPeers = this.upsertConnectedPeer({
+          peerFingerprint: targetFp,
+          nickname: targetNick,
+          transport: 'direct_wifi',
+          host: '192.168.49.1',
+          port: 0,
+          ssid: ssid,
+          bleAddress: peer.ble_address
+        });
         this.emitStatus(
-          this.status,
-          `配对成功！等待「${peer.nickname}」加入临时热点后自动传输...`,
+          {
+            active: true,
+            role: 'hosting_p2p',
+            ssid: ssid,
+            peerNickname: targetNick,
+            detail: `已与「${targetNick}」直连 (${ssid})，等待对端确认保存`,
+            bleDiag: this.status.bleDiag,
+            connectedPeers: nextPeers
+          },
+          `配对成功！已向「${targetNick}」发布待发文件，对端接入热点后将立即弹出接收确认`,
           true
         );
       } else if (action.action === 'join_peer_ap' && action.creds) {
         if (action.reply_packet) {
           await this.writeFramedPacket(client, pairChar, action.reply_packet);
         }
-        await this.joinTemporaryCandidateWifi(action.creds, peer.nickname);
+        await this.wifiHost.joinCandidateWifi(action.creds);
+        const targetNick = action.peer_nickname && action.peer_nickname.length > 0
+          ? action.peer_nickname
+          : peer.nickname;
+        const targetFp = action.peer_fingerprint ?? '';
+        const nextPeers = this.upsertConnectedPeer({
+          peerFingerprint: targetFp,
+          nickname: targetNick,
+          transport: 'direct_wifi',
+          host: action.creds.host_ip,
+          port: action.creds.https_port,
+          ssid: action.creds.ssid,
+          bleAddress: peer.ble_address
+        });
+        this.emitStatus(
+          {
+            active: true,
+            role: 'joined_candidate',
+            ssid: action.creds.ssid,
+            peerNickname: targetNick,
+            detail: `正在接入「${targetNick}」的临时热点 ${action.creds.ssid}`,
+            bleDiag: this.status.bleDiag,
+            connectedPeers: nextPeers
+          },
+          `正在接入临时热点 ${action.creds.ssid}，接入后将自动开始传输`,
+          true
+        );
         await this.delay(3000);
         this.bridge.startSendPaths(
           action.creds.host_ip,
           action.creds.https_port,
-          peer.nickname,
-          action.peer_fingerprint,
+          targetNick,
+          targetFp.length > 0 ? targetFp : undefined,
           localPaths,
           trustLongTerm
         );
@@ -839,124 +986,33 @@ export class DirectLinkManager {
     packetObj: Record<string, Object>
   ): Promise<void> {
     const frames = encodeGattFrames(JSON.stringify(packetObj), SAFE_GATT_CHUNK_BYTES);
-    this.debugLog(`writing ${frames.length} frames (20B each)`);
     for (let i = 0; i < frames.length; i++) {
       const writeChar: ble.BLECharacteristic = {
         serviceUuid: pairChar.serviceUuid,
         characteristicUuid: pairChar.characteristicUuid,
         characteristicValue: frames[i],
-        descriptors: []
+        descriptors: pairChar.descriptors
       };
       await client.writeCharacteristicValue(writeChar, ble.GattWriteType.WRITE);
+      await this.delay(15);
     }
   }
 
-  async startTemporaryP2pGroup(
-    role: 'initiator_hosts' | 'receiver_hosts',
-    peerNickname: string
-  ): Promise<DirectApCredentials> {
-    const id = this.bridge.bleGenerateApIdentity();
-    const cfg5g: wifiManager.WifiP2PConfig = {
-      deviceAddress: '',
-      netId: -1,
-      passphrase: id.passphrase,
-      groupName: id.ssid,
-      goBand: wifiManager.GroupOwnerBand.GO_BAND_5GHZ
-    };
-    try {
-      wifiManager.createGroup(cfg5g);
-    } catch {
-      const cfgAuto: wifiManager.WifiP2PConfig = {
-        deviceAddress: '',
-        netId: -1,
-        passphrase: id.passphrase,
-        groupName: id.ssid,
-        goBand: wifiManager.GroupOwnerBand.GO_BAND_AUTO
-      };
-      wifiManager.createGroup(cfgAuto);
-    }
-
-    this.hostingP2pGroup = true;
-    await this.delay(1200);
-
-    let actualSsid = id.ssid;
-    let actualPass = id.passphrase;
-    let hostIp = '192.168.49.1';
-    try {
-      const grp = await wifiManager.getCurrentGroup();
-      if (grp && grp.groupName) {
-        actualSsid = grp.groupName;
-      }
-      if (grp && grp.passphrase) {
-        actualPass = grp.passphrase;
-      }
-      const linked = await wifiManager.getP2pLinkedInfo();
-      if (linked && linked.groupOwnerAddr && linked.groupOwnerAddr.length > 0) {
-        hostIp = linked.groupOwnerAddr;
-      }
-    } catch {
-      // Keep generated defaults if P2P info settles slightly later.
-    }
-
-    this.debugLog(`P2P group active ssid=${actualSsid} hostIp=${hostIp}`);
-    this.emitStatus(
-      {
-        active: true,
-        role: 'hosting_p2p',
-        ssid: actualSsid,
-        peerNickname: peerNickname,
-        detail: `本机已建立临时直连热点 ${actualSsid}，等待「${peerNickname}」接入`,
-        bleDiag: this.status.bleDiag
-      },
-      `已开启临时直连热点 ${actualSsid}`
-    );
-
-    return this.bridge.bleBuildTempCreds(role, actualSsid, actualPass, hostIp);
-  }
-
-  async joinTemporaryCandidateWifi(creds: DirectApCredentials, peerNickname: string): Promise<void> {
-    this.debugLog(`joining candidate Wi-Fi ssid=${creds.ssid} host=${creds.host_ip}:${creds.https_port}`);
-    const cfg: wifiManager.WifiDeviceConfig = {
-      ssid: creds.ssid,
-      preSharedKey: creds.passphrase,
-      securityType: wifiManager.WifiSecurityType.WIFI_SEC_TYPE_PSK
-    };
-    const netId = await wifiManager.addCandidateConfig(cfg);
-    this.activeCandidateNetId = netId;
-    wifiManager.connectToCandidateConfig(netId);
-    this.emitStatus(
-      {
-        active: true,
-        role: 'joined_candidate',
-        ssid: creds.ssid,
-        peerNickname: peerNickname,
-        detail: `正在接入「${peerNickname}」的临时直连热点 ${creds.ssid}（请在系统弹窗点允许）`,
-        bleDiag: this.status.bleDiag
-      },
-      `正在接入临时直连热点 ${creds.ssid}，请在系统提示中点允许`,
-      true
-    );
-  }
-
+  /**
+   * Optimistic instant UI teardown + deferred async `wifiManager.removeGroup()` so clicking
+   * "关闭直连" NEVER freezes or stutters the UI thread!
+   */
   teardownTemporaryNetwork(): void {
-    if (this.hostingP2pGroup) {
-      try {
-        wifiManager.removeGroup();
-      } catch {
-        // Ignore
-      }
-      this.hostingP2pGroup = false;
+    try {
+      this.bridge.stopDirectPullWatcher();
+    } catch {
+      // Ignore
     }
-    if (this.activeCandidateNetId >= 0) {
-      const id = this.activeCandidateNetId;
-      this.activeCandidateNetId = -1;
-      try {
-        wifiManager.removeCandidateConfig(id);
-      } catch {
-        // Ignore
-      }
-    }
-    if (this.status.active) {
+    const remainingPeers = this.status.connectedPeers.filter(
+      (p: ConnectedPeerView) => p.transport !== 'direct_wifi'
+    );
+    const wasActive = this.status.active || remainingPeers.length !== this.status.connectedPeers.length;
+    if (wasActive) {
       this.emitStatus(
         {
           active: false,
@@ -964,12 +1020,18 @@ export class DirectLinkManager {
           ssid: '',
           peerNickname: '',
           detail: '',
-          bleDiag: this.status.bleDiag
+          bleDiag: this.status.bleDiag,
+          connectedPeers: remainingPeers
         },
-        '已关闭临时直连网络并恢复原网络',
-        true
+        '正在关闭临时直连网络并恢复原网络...',
+        false
       );
     }
+    this.wifiHost.teardownDeferred(() => {
+      if (wasActive) {
+        this.emitStatus(this.status, '已关闭临时直连网络并恢复原网络', true);
+      }
+    });
   }
 
   private delay(ms: number): Promise<void> {

@@ -174,6 +174,47 @@ h2 { margin: 0; font-size: 15px; }
   border-color: rgba(137, 87, 229, 0.55);
   background: #1b1a2d;
 }
+.connected-card {
+  border-color: rgba(46, 160, 67, 0.7);
+  background: #14261c;
+}
+.device-card.selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(47, 129, 247, 0.35);
+}
+.card-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+.head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.mini-btn {
+  padding: 4px 10px;
+  font-size: 12px;
+  border-radius: 6px;
+}
+.mini-btn.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.queue-bar {
+  font-size: 12px;
+  color: #d2a8ff;
+  background: rgba(137, 87, 229, 0.14);
+  border: 1px solid rgba(137, 87, 229, 0.45);
+  padding: 6px 10px;
+  border-radius: 8px;
+}
+.list-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
 .tag-ble {
   font-size: 11px;
   color: #d2a8ff;

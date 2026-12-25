@@ -24,7 +24,7 @@
         <button class="seg-btn" data-vis="trusted_only">仅信任设备</button>
         <button class="seg-btn" data-vis="invisible">不可见</button>
       </div>
-      <button id="btn-choose-recv" class="ghost">更改保存目录</button>
+      <button id="btn-choose-recv" class="ghost">修改默认保存目录</button>
       <button id="btn-trusted-modal" class="ghost">已信任设备 (<span id="trusted-count">0</span>)</button>
     </div>
   </header>
@@ -82,20 +82,45 @@
     </section>
 
     <section class="panel right-panel">
-      <div class="panel-head">
-        <h2>附近设备（局域网自动发现）</h2>
-        <span class="hint">点击设备即可发送</span>
-      </div>
-      <div id="devices-list" class="device-grid">
-        <div class="empty-state">正在局域网搜索附近运行 ZTransfer 的设备...</div>
+      <!-- 1. Connected Devices -->
+      <div id="connected-devices-section" class="list-section hidden">
+        <div class="panel-head">
+          <h2>已连接设备 (<span id="connected-count">0</span>)</h2>
+          <span class="hint">已自动从下方发现列表移入此处</span>
+        </div>
+        <div id="connected-devices-list" class="device-grid"></div>
       </div>
 
-      <div class="panel-head" style="margin-top: 14px;">
-        <h2>附近蓝牙设备（无需局域网 · 自动临时组网）</h2>
-        <span class="hint" id="ble-status-hint">蓝牙扫描中</span>
+      <!-- 2. LAN Devices -->
+      <div class="list-section">
+        <div class="panel-head">
+          <h2>局域网设备</h2>
+          <div class="head-actions">
+            <button id="btn-lan-multi" class="mini-btn">多选</button>
+            <button id="btn-lan-batch-send" class="mini-btn primary hidden">群发 (<span id="lan-sel-count">0</span>)</button>
+          </div>
+        </div>
+        <div id="devices-list" class="device-grid">
+          <div class="empty-state">正在局域网搜索附近运行 ZTransfer 的设备...</div>
+        </div>
       </div>
-      <div id="ble-devices-list" class="device-grid">
-        <div class="empty-state">正在扫描附近开启蓝牙的 ZTransfer 设备...</div>
+
+      <!-- 3. BLE Discovered Devices -->
+      <div class="list-section" style="margin-top: 12px;">
+        <div class="panel-head">
+          <div>
+            <h2>蓝牙发现设备</h2>
+            <span class="hint" id="ble-status-hint">蓝牙扫描中</span>
+          </div>
+          <div class="head-actions">
+            <button id="btn-ble-multi" class="mini-btn">多选</button>
+            <button id="btn-ble-batch-send" class="mini-btn primary hidden">队列群发 (<span id="ble-sel-count">0</span>)</button>
+          </div>
+        </div>
+        <div id="ble-queue-bar" class="queue-bar hidden"></div>
+        <div id="ble-devices-list" class="device-grid">
+          <div class="empty-state">正在扫描附近开启蓝牙的 ZTransfer 设备...</div>
+        </div>
       </div>
 
       <div class="panel-head" style="margin-top: 16px;">
@@ -120,6 +145,7 @@
   </div>
 
   <footer class="footer" id="toast-bar">就绪 · 局域网端到端 mTLS 1.3 加密直传</footer>
+  <script src="device-lists.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
