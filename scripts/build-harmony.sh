@@ -9,13 +9,23 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HARMONY_DIR="$REPO_ROOT/apps/harmony"
 COMMANDLINE_TOOL_DIR="${COMMANDLINE_TOOL_DIR:-$HOME/tools/command-line-tools}"
 
-if [ -d "$COMMANDLINE_TOOL_DIR" ]; then
-  if [ -z "${JAVA_HOME:-}" ] && command -v javac >/dev/null 2>&1; then
+if [ -z "${JAVA_HOME:-}" ]; then
+  if [ -x "$HOME/tools/jdk-21/bin/javac" ]; then
+    JAVA_HOME="$HOME/tools/jdk-21"
+    export JAVA_HOME
+  elif command -v javac >/dev/null 2>&1; then
     JAVA_HOME="$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")"
     export JAVA_HOME
   fi
+fi
+
+if [ -n "${JAVA_HOME:-}" ] && [ -x "$JAVA_HOME/bin/java" ]; then
+  export PATH="$JAVA_HOME/bin:$PATH"
+fi
+
+if [ -d "$COMMANDLINE_TOOL_DIR" ]; then
   export DEVECO_SDK_HOME="${DEVECO_SDK_HOME:-$COMMANDLINE_TOOL_DIR/sdk}"
-  export PATH="${JAVA_HOME:+$JAVA_HOME/bin:}$COMMANDLINE_TOOL_DIR/node/bin:$COMMANDLINE_TOOL_DIR/hvigor/bin:$COMMANDLINE_TOOL_DIR/ohpm/bin:$DEVECO_SDK_HOME/default/openharmony/toolchains:$PATH"
+  export PATH="$COMMANDLINE_TOOL_DIR/node/bin:$COMMANDLINE_TOOL_DIR/hvigor/bin:$COMMANDLINE_TOOL_DIR/ohpm/bin:$COMMANDLINE_TOOL_DIR/bin:$DEVECO_SDK_HOME/default/openharmony/toolchains:$PATH"
 fi
 
 MISSING=()

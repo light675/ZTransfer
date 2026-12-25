@@ -18,7 +18,8 @@
 - **外部子工具情况**：本机已检测到 `codex` 与 `opencode` 可执行文件，但在当前沙箱环境中 `opencode models` 受限于只读 `$HOME/.config/opencode` 未调用 Qwen/DeepSeek；按 `AGENTS.md` §2.2 第 5 条约定，直接完成所有可推进设计与实现，未声称调用未实际使用的模型。
 - **工具链状态**：
   - 已在主机（`Linux aarch64`，`Ubuntu 22.04.5`，`glibc 2.35`，23 GiB RAM，179 GiB 可用磁盘）安装稳定版 Rust（`rustc 1.101.0` / `cargo 1.101.0` / `clippy` / `rustfmt`）。
-  - 主机缺少 `java`（JDK 21）、`ohpm`、`hvigorw`（华为 ARM64 Command Line Tools 未安装），且无 Windows 构建主机与真机硬件。
+  - 已在主机安装用户级 OpenJDK 21（ARM64，`$HOME/tools/jdk-21`，`openjdk 21.0.13.1`），`scripts/build-harmony.sh` 已可自动识别 `java` 与 `node`。
+  - 主机仍缺少华为官方 `ohpm`、`hvigorw` 与 HarmonyOS SDK（华为开发者联盟下载中心需登录华为账号并同意许可协议后下载 Linux ARM64 版 Command Line Tools），且无 Windows 构建主机与真机硬件。
 
 ## 3. 关键架构与一致性决策
 
@@ -46,7 +47,7 @@
 |---|---|---|---|
 | Linux 核心测试与静态检查 | `./scripts/verify-linux.sh` | **通过** | `cargo fmt --check` 通过；`cargo clippy --offline --all-targets -- -D warnings` 0 警告；`core_suite` 9/9 通过（含空文件、边界、真实 `>4 GiB` 稀疏偏移与 mTLS 分块、乱序/重复/错摘要、拒收、路径/符号链接逃逸、同名冲突、BLE 隐私、静默中间篡改）；`multiprocess_recovery` 8/8 通过（真实独立 OS 进程双向收发、6 类崩溃点与丢失回执、源变更、磁盘满、临时文件损坏、Pull 崩溃与换端口恢复）；无密钥/签名产物泄漏 |
 | 依赖与许可审计 | `cargo metadata --offline --format-version 1 --manifest-path core/Cargo.toml` | **通过** | 共 145 个外部 crate，0 个未知许可，0 个纯 Copyleft 许可（见 `docs/dependencies.md`） |
-| 鸿蒙构建 | `./scripts/build-harmony.sh` | **受阻（未编译）** | 缺少 `java`、`ohpm`、`hvigorw`（退出码 2）；工程配置与 ArkTS 源码已就绪，未生成 HAP |
+| 鸿蒙构建 | `./scripts/build-harmony.sh` | **受阻（未编译）** | 已就绪 `java`（JDK 21.0.13.1 ARM64）与 `node`；缺少华为官方 `ohpm`、`hvigorw` 与 SDK（需登录华为账号下载 ARM64 Command Line Tools，脚本退出码 2），未生成 HAP |
 | Windows 构建 | `powershell -File scripts/verify-windows.ps1` | **未执行（受阻：无 Windows 主机）** | 当前为 Linux aarch64 环境，待在本地 Windows 执行真实编译与 WinRT 无线验证 |
 | 双端真机互通 | 见 `docs/real-device-test-plan.md` | **未执行（受阻：无真机与本地签名环境）** | 未进行真机无线测速、休眠、换网与 1/10/50 GB 实测，严禁以回环结果替代真机验收 |
 
