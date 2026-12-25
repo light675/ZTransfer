@@ -686,6 +686,20 @@ export class DirectLinkManager {
     await this.notifyPacketToGattClient(deviceId, respPacket);
   }
 
+  async rejectIncomingBlePin(sessionId: string): Promise<void> {
+    this.bridge.rejectPairing(sessionId);
+    const deviceId = this.sessionDeviceMap.get(sessionId);
+    if (deviceId) {
+      const rejectPkt: Record<string, Object> = {
+        'kind': 'reject',
+        'session_id': sessionId,
+        'reason': '接收方已拒绝此次配对请求'
+      };
+      await this.notifyPacketToGattClient(deviceId, rejectPkt);
+      this.sessionDeviceMap.delete(sessionId);
+    }
+  }
+
   async initiateBleDirectSend(
     peer: BleDiscoveredPeer,
     localPaths: string[],

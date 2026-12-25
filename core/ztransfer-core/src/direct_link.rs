@@ -657,6 +657,24 @@ impl DirectLinkCoordinator {
             .unwrap_or(false)
     }
 
+    /// Reject and remove an incoming BLE pairing session immediately.
+    pub fn reject_inbound_ble_pairing(&self, session_id: &str) -> bool {
+        self.inbound_pin
+            .lock()
+            .unwrap()
+            .remove(session_id)
+            .is_some()
+    }
+
+    /// Cancel and remove an outbound BLE pairing session immediately.
+    pub fn cancel_outbound_ble_pairing(&self, session_id: &str) -> bool {
+        self.outbound_pin
+            .lock()
+            .unwrap()
+            .remove(session_id)
+            .is_some()
+    }
+
     /// Initiator creates an encrypted BLE direct-link offer for a long-term trusted peer (zero PIN).
     pub fn create_trusted_offer(
         &self,

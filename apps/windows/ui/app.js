@@ -95,7 +95,7 @@ async function sendToBlePeer(peer) {
     toast(
       peer.trusted
         ? `已通过蓝牙向已信任设备「${peer.nickname}」发起临时直连组网...`
-        : `已通过蓝牙向「${peer.nickname}」发起临时组网，请在对方输入 6 位配对码`
+        : `正在通过蓝牙连接「${peer.nickname}」，送达后将同步显示 6 位配对码...`
     );
     stagedPaths = [];
     renderStaged();
@@ -161,66 +161,120 @@ function renderState(st) {
     pinBanner.classList.add('hidden');
   }
 
-  // 2) Incoming 6-digit PIN entry prompts (preserve input value while polling)
+  // 2) Incoming 6-digit PIN entry prompts:
+  //    - Incremental keyed DOM reconciliation so <input class="pin-entry"> NEVER loses focus!
+  //    - Single-focus mutual exclusion: if an outbound 6-digit PIN banner is already open,
+  //      show a compact one-click switch bar instead of stacking two full pairing UIs.
   const pinWrap = document.getElementById('incoming-pin-container');
-  const existingInputs = new Map();
+  const hasOutboundPin = Boolean(st.active_outbound_pin);
+  const desiredSids = new Set(st.pending_pairings.map((p) => p.session_id));
+
+  // Remove cards whose sessions ended or mode switched (full <-> conflict switch bar)
   pinWrap.querySelectorAll('[data-sid]').forEach((el) => {
-    const inp = el.querySelector('.pin-entry');
-    const chk = el.querySelector('.pin-trust-chk');
-    existingInputs.set(el.dataset.sid, {
-      pin: inp ? inp.value : '',
-      trust: chk ? chk.checked : true,
-    });
+    const modeWanted = hasOutboundPin ? 'conflict' : 'entry';
+    if (!desiredSids.has(el.dataset.sid) || el.dataset.mode !== modeWanted) {
+      el.remove();
+    }
   });
-  pinWrap.innerHTML = '';
+
   for (const p of st.pending_pairings) {
-    const saved = existingInputs.get(p.session_id) || { pin: '', trust: true };
-    const card = document.createElement('div');
+    const modeWanted = hasOutboundPin ? 'conflict' : 'entry';
+    let card = pinWrap.querySelector(`[data-sid="${CSS.escape(p.session_id)}"]`);
+    if (card) {
+      // Update dynamic text in place without touching the focused input element!
+      const hintEl = card.querySelector('.pin-attempts-hint');
+      if (hintEl) {
+        hintEl.textContent = `请输入发起端显示的 6 位配对码（剩余尝试 ${p.attempts_remaining} 次）`;
+      }
+      continue;
+    }
+
+    card = document.createElement('div');
     card.className = 'prompt-card';
     card.dataset.sid = p.session_id;
-    card.innerHTML = `
-      <div>
-        <div><strong>${p.session_id.startsWith('ble-') ? '[蓝牙临时直连] ' : ''}${p.initiator_nickname}</strong> 请求连接并发送：${p.preview.summary || '文件'}（${fmtBytes(p.preview.total_bytes)}）</div>
-        <div class="hint">请输入发起端显示的 6 位配对码（剩余尝试 ${p.attempts_remaining} 次）</div>
-        <label class="trust-check" style="margin-top:6px;">
-          <input type="checkbox" class="pin-trust-chk" ${saved.trust ? 'checked' : ''} />
-          长期信任此设备（下次免输配对码）
-        </label>
-      </div>
-      <div class="btn-row" style="align-items:center;">
-        <input class="pin-entry" type="text" maxlength="7" placeholder="6位数字" value="${saved.pin}" />
-        <button class="primary btn-ok">确认连接</button>
-        <button class="danger btn-no">拒绝</button>
-      </div>`;
-    card.querySelector('.btn-ok').onclick = async () => {
-      const pinVal = card.querySelector('.pin-entry').value.trim();
-      const trustVal = card.querySelector('.pin-trust-chk').checked;
-      try {
-        await invoke('submit_pairing_pin', {
-          sessionId: p.session_id,
-          pin: pinVal,
-          trustLongTerm: trustVal,
-        });
-        toast('已提交 6 位配对码，正在完成加密验证...');
+    card.dataset.mode = modeWanted;
+
+    if (hasOutboundPin) {
+      card.innerHTML = `
+        <div>
+          <div><strong>${p.initiator_nickname}</strong> 也向你发起了连接请求（当前正在等待对方输入你的 6 位码）</div>
+          <div class="hint">为避免同时出现两套配对界面，可一键切换为接收模式或拒绝对方</div>
+        </div>
+        <div class="btn-row">
+          <button class="primary btn-switch-recv">取消我的发送，改为接收</button>
+          <button class="danger btn-no">拒绝对方</button>
+        </div>`;
+      card.querySelector('.btn-switch-recv').onclick = async () => {
+        await invoke('cancel_outbound_pairing');
+        toast(`已取消本机发送，请向「${p.initiator_nickname}」输入 6 位配对码`);
         refreshState();
-      } catch (err) {
-        toast(`配对码校验失败：${err}`);
-      }
-    };
-    card.querySelector('.btn-no').onclick = async () => {
-      await invoke('reject_pairing', { sessionId: p.session_id });
-      toast('已拒绝配对请求');
-      refreshState();
-    };
+      };
+      card.querySelector('.btn-no').onclick = async () => {
+        await invoke('reject_pairing', { sessionId: p.session_id });
+        card.remove();
+        toast('已拒绝对方配对请求');
+        refreshState();
+      };
+    } else {
+      card.innerHTML = `
+        <div>
+          <div><strong>${p.session_id.startsWith('ble-') ? '[蓝牙临时直连] ' : ''}${p.initiator_nickname}</strong> 请求连接并发送：${p.preview.summary || '文件'}（${fmtBytes(p.preview.total_bytes)}）</div>
+          <div class="hint pin-attempts-hint">请输入发起端显示的 6 位配对码（剩余尝试 ${p.attempts_remaining} 次）</div>
+          <label class="trust-check" style="margin-top:6px;">
+            <input type="checkbox" class="pin-trust-chk" checked />
+            长期信任此设备（下次免输配对码）
+          </label>
+        </div>
+        <div class="btn-row" style="align-items:center;">
+          <input class="pin-entry" type="text" maxlength="7" placeholder="6位数字" autocomplete="off" />
+          <button class="primary btn-ok">确认连接</button>
+          <button class="danger btn-no">拒绝</button>
+        </div>`;
+      const inputEl = card.querySelector('.pin-entry');
+      const submitFn = async () => {
+        const pinVal = inputEl.value.trim();
+        const trustVal = card.querySelector('.pin-trust-chk').checked;
+        try {
+          await invoke('submit_pairing_pin', {
+            sessionId: p.session_id,
+            pin: pinVal,
+            trustLongTerm: trustVal,
+          });
+          toast('已提交 6 位配对码，正在完成加密验证...');
+          refreshState();
+        } catch (err) {
+          toast(`配对码校验失败：${err}`);
+        }
+      };
+      card.querySelector('.btn-ok').onclick = submitFn;
+      inputEl.onkeydown = (ev) => {
+        if (ev.key === 'Enter') submitFn();
+      };
+      card.querySelector('.btn-no').onclick = async () => {
+        await invoke('reject_pairing', { sessionId: p.session_id });
+        card.remove();
+        toast('已拒绝配对请求');
+        refreshState();
+      };
+    }
     pinWrap.appendChild(card);
   }
 
-  // 3) Incoming transfer confirmation cards
+  // 3) Incoming transfer confirmation cards (keyed incremental update so clicks never get dropped)
   const incWrap = document.getElementById('incoming-transfer-container');
-  incWrap.innerHTML = '';
+  const desiredReqs = new Set(st.pending_incoming_transfers.map((r) => r.request_id));
+  incWrap.querySelectorAll('[data-reqid]').forEach((el) => {
+    if (!desiredReqs.has(el.dataset.reqid)) {
+      el.remove();
+    }
+  });
   for (const req of st.pending_incoming_transfers) {
+    if (incWrap.querySelector(`[data-reqid="${CSS.escape(req.request_id)}"]`)) {
+      continue;
+    }
     const card = document.createElement('div');
     card.className = 'prompt-card';
+    card.dataset.reqid = req.request_id;
     card.innerHTML = `
       <div>
         <div><strong>${req.peer_nickname}</strong> 准备发送：<strong>${req.relative_path}</strong>（${fmtBytes(req.size_bytes)}）</div>
@@ -232,11 +286,13 @@ function renderState(st) {
       </div>`;
     card.querySelector('.btn-acc').onclick = async () => {
       await invoke('decide_incoming_transfer', { requestId: req.request_id, accept: true });
+      card.remove();
       toast(`已确认接收 ${req.relative_path}`);
       refreshState();
     };
     card.querySelector('.btn-dec').onclick = async () => {
       await invoke('decide_incoming_transfer', { requestId: req.request_id, accept: false });
+      card.remove();
       toast(`已拒绝接收 ${req.relative_path}`);
       refreshState();
     };
@@ -446,6 +502,17 @@ document.getElementById('btn-trusted-modal').onclick = () => {
 };
 document.getElementById('btn-close-modal').onclick = () => {
   document.getElementById('trusted-modal').classList.add('hidden');
+};
+
+document.getElementById('btn-cancel-outbound-pin').onclick = async () => {
+  if (!invoke) return;
+  try {
+    await invoke('cancel_outbound_pairing');
+    toast('已取消当前发送请求');
+    refreshState();
+  } catch (err) {
+    toast(`取消发送失败：${err}`);
+  }
 };
 
 document.getElementById('btn-close-direct-link').onclick = async () => {

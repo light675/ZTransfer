@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use tauri::{DragDropEvent, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 use windows_radio::{
-    initiate_windows_ble_send, refresh_windows_ble_beacon, submit_windows_ble_pin,
-    DirectLinkUiStatus, WindowsRadioController,
+    initiate_windows_ble_send, refresh_windows_ble_beacon, reject_windows_ble_pairing,
+    submit_windows_ble_pin, DirectLinkUiStatus, WindowsRadioController,
 };
 use ztransfer_core::discovery::{VisibilityMode, DEFAULT_DISCOVERY_PORT};
 use ztransfer_core::engine::{EngineStateSnapshot, ZTransferEngine};
@@ -235,7 +235,17 @@ fn submit_pairing_pin(
 
 #[tauri::command]
 fn reject_pairing(state: State<'_, DesktopState>, session_id: String) {
-    state.engine.reject_pairing(&session_id);
+    if session_id.starts_with("ble-") {
+        reject_windows_ble_pairing(&state.radio, &state.engine, &session_id);
+    } else {
+        state.engine.reject_pairing(&session_id);
+    }
+}
+
+#[tauri::command]
+fn cancel_outbound_pairing(state: State<'_, DesktopState>) {
+    state.engine.cancel_outbound_pairing();
+    state.radio.lock().unwrap().close_session_network();
 }
 
 #[tauri::command]
@@ -407,6 +417,7 @@ fn main() {
             set_receive_dir,
             submit_pairing_pin,
             reject_pairing,
+            cancel_outbound_pairing,
             decide_incoming_transfer,
             set_peer_auto_accept,
             revoke_peer,

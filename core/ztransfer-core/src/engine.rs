@@ -262,6 +262,19 @@ impl ZTransferEngine {
 
     pub fn reject_pairing(&self, session_id: &str) {
         self.server.pairing.reject_pairing(session_id);
+        self.direct_link.reject_inbound_ble_pairing(session_id);
+    }
+
+    pub fn cancel_outbound_pairing(&self) {
+        let sid = self
+            .active_outbound_pin
+            .lock()
+            .unwrap()
+            .take()
+            .map(|p| p.session_id);
+        if let Some(session_id) = sid {
+            self.direct_link.cancel_outbound_ble_pairing(&session_id);
+        }
     }
 
     pub fn decide_incoming_transfer(&self, request_id: &str, accept: bool) {
@@ -399,9 +412,11 @@ impl ZTransferEngine {
             .create_trusted_offer(trusted_peer_fp, hosted_creds)
     }
 
-    pub fn ble_start_pin_offer(
+    /// Prepare a BLE 6-digit PIN offer WITHOUT showing the PIN banner yet; call
+    /// `ble_activate_outbound_pin` only after the BLE GATT write succeeds so failed
+    /// connects never leave a ghost PIN banner on screen.
+    pub fn ble_prepare_pin_offer(
         &self,
-        target_nickname: String,
         summary: String,
         file_count: u64,
         total_bytes: u64,
@@ -414,21 +429,48 @@ impl ZTransferEngine {
             file_count,
             total_bytes,
         };
-        let (sid, pin_disp, pkt) = self.direct_link.start_pin_offer(
+        self.direct_link.start_pin_offer(
             &nick,
             &self.identity.fingerprint,
             preview,
             hosted_creds,
             trust_long_term,
             None,
-        )?;
+        )
+    }
+
+    pub fn ble_activate_outbound_pin(
+        &self,
+        session_id: String,
+        pin_display: String,
+        target_nickname: String,
+    ) {
         *self.active_outbound_pin.lock().unwrap() = Some(ActiveOutboundPin {
-            session_id: sid.clone(),
-            pin_display: pin_disp.clone(),
+            session_id,
+            pin_display,
             target_nickname,
             expires_at_unix: now_unix_secs() + PAIRING_PIN_TTL_SECS,
-            status: "已通过蓝牙发起临时直连，请在接收设备输入此 6 位配对码".into(),
+            status: "已送达对端，请在接收设备输入此 6 位配对码".into(),
         });
+    }
+
+    pub fn ble_start_pin_offer(
+        &self,
+        target_nickname: String,
+        summary: String,
+        file_count: u64,
+        total_bytes: u64,
+        hosted_creds: Option<DirectApCredentials>,
+        trust_long_term: bool,
+    ) -> Result<(String, String, DirectLinkPacket)> {
+        let (sid, pin_disp, pkt) = self.ble_prepare_pin_offer(
+            summary,
+            file_count,
+            total_bytes,
+            hosted_creds,
+            trust_long_term,
+        )?;
+        self.ble_activate_outbound_pin(sid.clone(), pin_disp.clone(), target_nickname);
         Ok((sid, pin_disp, pkt))
     }
 

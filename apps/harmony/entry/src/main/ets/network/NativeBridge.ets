@@ -312,6 +312,10 @@ export class NativeZTransferBridge {
     callNative<Object>('reject_pairing', sessionId);
   }
 
+  cancelOutboundPairing(): void {
+    callNative<Object>('cancel_outbound_pairing', '{}');
+  }
+
   decideIncomingTransfer(requestId: string, accept: boolean): void {
     const payload: DecideTransferPayload = {
       request_id: requestId,

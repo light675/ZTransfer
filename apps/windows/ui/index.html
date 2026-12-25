@@ -44,7 +44,10 @@
       <div class="banner-title">请在 <strong id="pin-target-name">对端设备</strong> 输入以下 6 位配对码</div>
       <div class="banner-sub" id="pin-status-text">2 分钟内有效 · 输错 5 次自动作废</div>
     </div>
-    <div class="big-pin" id="big-pin-value">000 000</div>
+    <div style="display:flex;align-items:center;gap:12px;">
+      <div class="big-pin" id="big-pin-value">000 000</div>
+      <button id="btn-cancel-outbound-pin" class="danger">取消发送</button>
+    </div>
   </section>
 
   <!-- Incoming 6-digit PIN confirmation prompt (Receiver) -->

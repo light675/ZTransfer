@@ -486,7 +486,25 @@ pub fn refresh_windows_ble_beacon(
 ) {
 }
 
+#[cfg(windows)]
+fn parse_ble_addr_and_type(ble_address: &str) -> Result<(u64, i32), String> {
+    if let Some((addr_s, typ_s)) = ble_address.split_once(':') {
+        let addr = addr_s
+            .parse::<u64>()
+            .map_err(|_| format!("无效蓝牙设备地址: {ble_address}"))?;
+        let typ = typ_s.parse::<i32>().unwrap_or(1);
+        Ok((addr, typ))
+    } else {
+        let addr = ble_address
+            .parse::<u64>()
+            .map_err(|_| format!("无效蓝牙设备地址: {ble_address}"))?;
+        Ok((addr, 1)) // Default to Random (RPA) for HarmonyOS/Android phones
+    }
+}
+
 /// Initiate an outbound BLE Direct-Link transfer from Windows to a discovered BLE peer.
+/// Note: For new peers, the 6-digit PIN banner is ONLY shown after the BLE `PinDirectStart`
+/// packet is actually written to the peer's GATT server (preventing ghost PIN banners).
 #[cfg(windows)]
 pub fn initiate_windows_ble_send(
     radio: Arc<Mutex<WindowsRadioController>>,
@@ -497,12 +515,23 @@ pub fn initiate_windows_ble_send(
     paths: Vec<String>,
     trust_long_term: bool,
 ) -> Result<(), String> {
-    let addr_u64 = ble_address
-        .parse::<u64>()
-        .map_err(|_| format!("无效蓝牙设备地址: {ble_address}"))?;
+    // Refresh to the latest observed RPA address if the peer rotated its BLE address recently.
+    let latest_addr_str = engine
+        .direct_link
+        .list_ble_peers()
+        .into_iter()
+        .find(|p| {
+            p.ble_address == ble_address
+                || (trusted_fp.is_some() && p.trusted_fingerprint == trusted_fp)
+                || p.nickname == target_nickname
+        })
+        .map(|p| p.ble_address)
+        .unwrap_or(ble_address);
+
+    let (addr_u64, addr_type_i32) = parse_ble_addr_and_type(&latest_addr_str)?;
     let listen_port = engine.listen_port();
     ble_debug_log(&format!(
-        "initiate_windows_ble_send addr={addr_u64} nick={target_nickname} trusted={}",
+        "initiate_windows_ble_send addr={addr_u64} addr_type={addr_type_i32} nick={target_nickname} trusted={}",
         trusted_fp.is_some()
     ));
 
@@ -534,14 +563,14 @@ pub fn initiate_windows_ble_send(
         format!("{} 个项目", paths.len())
     };
 
-    let initial_pkt = if let Some(fp) = trusted_fp.as_deref() {
-        engine
+    let (initial_pkt, deferred_pin) = if let Some(fp) = trusted_fp.as_deref() {
+        let pkt = engine
             .ble_create_trusted_offer(fp, hosted_creds)
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        (pkt, None)
     } else {
-        let (_sid, _pin, pkt) = engine
-            .ble_start_pin_offer(
-                target_nickname.clone(),
+        let (sid, pin_disp, pkt) = engine
+            .ble_prepare_pin_offer(
                 summary,
                 paths.len() as u64,
                 0,
@@ -549,7 +578,7 @@ pub fn initiate_windows_ble_send(
                 trust_long_term,
             )
             .map_err(|e| e.to_string())?;
-        pkt
+        (pkt, Some((sid, pin_disp)))
     };
 
     {
@@ -566,16 +595,18 @@ pub fn initiate_windows_ble_send(
             radio.clone(),
             engine.clone(),
             addr_u64,
+            addr_type_i32,
             target_nickname,
             initial_pkt,
+            deferred_pin,
             paths,
             trust_long_term,
         ) {
             ble_debug_log(&format!("BLE client exchange failed: {err}"));
-            engine.ble_clear_outbound_pin();
+            engine.cancel_outbound_pairing();
             let mut r = radio.lock().unwrap();
+            r.close_session_network();
             r.ui_status.ble_error = Some(format!("蓝牙握手失败：{err}"));
-            r.ui_status.detail = format!("蓝牙临时直连失败：{err}");
             r.ui_status.ble_diag = format!("握手失败：{err}");
         }
     });
@@ -594,6 +625,31 @@ pub fn initiate_windows_ble_send(
     _trust_long_term: bool,
 ) -> Result<(), String> {
     Err("Windows BLE direct send requires Windows runtime".into())
+}
+
+/// Reject an incoming BLE pairing session on Windows and notify the initiator via BLE GATT.
+#[cfg(windows)]
+pub fn reject_windows_ble_pairing(
+    radio: &Arc<Mutex<WindowsRadioController>>,
+    engine: &Arc<ZTransferEngine>,
+    session_id: &str,
+) {
+    engine.reject_pairing(session_id);
+    let pkt = DirectLinkPacket::Reject {
+        session_id: session_id.to_string(),
+        reason: "接收方已拒绝此次配对请求".into(),
+        retry_pake_msg_a_hex: None,
+    };
+    let _ = notify_windows_gatt_subscribers(radio, &pkt);
+}
+
+#[cfg(not(windows))]
+pub fn reject_windows_ble_pairing(
+    _radio: &Arc<Mutex<WindowsRadioController>>,
+    engine: &Arc<ZTransferEngine>,
+    session_id: &str,
+) {
+    engine.reject_pairing(session_id);
 }
 
 /// Submit receiver 6-digit PIN for an incoming BLE pairing session on Windows.
@@ -899,6 +955,8 @@ fn init_windows_ble_watcher(
         >::new(move |_, args| {
             if let Some(args) = args {
                 let addr = args.BluetoothAddress()?;
+                let addr_type = args.BluetoothAddressType().map(|t| t.0).unwrap_or(1);
+                let ble_addr_str = format!("{addr}:{addr_type}");
                 let rssi = args.RawSignalStrengthInDBm()?;
                 let adv = args.Advertisement()?;
                 let mut matched_zt = false;
@@ -919,7 +977,7 @@ fn init_windows_ble_watcher(
                     let reader = DataReader::FromBuffer(&ibuf)?;
                     reader.ReadBytes(&mut bytes)?;
                     if engine
-                        .ble_ingest_mfr_beacon(&bytes, &addr.to_string(), rssi)
+                        .ble_ingest_mfr_beacon(&bytes, &ble_addr_str, rssi)
                         .is_some()
                     {
                         matched_zt = true;
@@ -945,7 +1003,7 @@ fn init_windows_ble_watcher(
                         if bytes[0] == 0x74
                             && bytes[1] == 0xFE
                             && engine
-                                .ble_ingest_mfr_beacon(&bytes[2..], &addr.to_string(), rssi)
+                                .ble_ingest_mfr_beacon(&bytes[2..], &ble_addr_str, rssi)
                                 .is_some()
                         {
                             matched_zt = true;
@@ -973,52 +1031,70 @@ fn init_windows_ble_watcher(
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn run_windows_ble_client_exchange(
     radio: Arc<Mutex<WindowsRadioController>>,
     engine: Arc<ZTransferEngine>,
     addr: u64,
+    addr_type_i32: i32,
     target_nickname: String,
     initial_pkt: DirectLinkPacket,
+    deferred_pin: Option<(String, String)>,
     paths: Vec<String>,
     trust_long_term: bool,
 ) -> Result<(), String> {
     use windows::core::GUID;
-    use windows::Devices::Bluetooth::BluetoothLEDevice;
     use windows::Devices::Bluetooth::GenericAttributeProfile::{
         GattCharacteristic, GattClientCharacteristicConfigurationDescriptorValue,
         GattCommunicationStatus, GattValueChangedEventArgs,
     };
+    use windows::Devices::Bluetooth::{
+        BluetoothAddressType, BluetoothCacheMode, BluetoothLEDevice,
+    };
     use windows::Foundation::TypedEventHandler;
     use windows::Storage::Streams::{DataReader, DataWriter};
 
-    ble_debug_log(&format!("step=1 FromBluetoothAddressAsync({addr})"));
-    let dev = BluetoothLEDevice::FromBluetoothAddressAsync(addr)
-        .map_err(|e| format!("FromBluetoothAddressAsync: {e}"))?
-        .get()
-        .map_err(|e| format!("FromBluetoothAddressAsync.get: {e}"))?;
+    let primary_type = match addr_type_i32 {
+        0 => BluetoothAddressType::Public,
+        _ => BluetoothAddressType::Random,
+    };
+    ble_debug_log(&format!(
+        "step=1 FromBluetoothAddressWithBluetoothAddressTypeAsync({addr}, {primary_type:?})"
+    ));
+    let dev =
+        BluetoothLEDevice::FromBluetoothAddressWithBluetoothAddressTypeAsync(addr, primary_type)
+            .map_err(|e| format!("FromBluetoothAddressWithType: {e}"))?
+            .get()
+            .map_err(|e| format!("FromBluetoothAddressWithType.get: {e}"))?;
 
-    ble_debug_log("step=2 GetGattServicesForUuidAsync(0xFE74)");
+    ble_debug_log("step=2 GetGattServicesForUuidWithCacheModeAsync(0xFE74, Uncached)");
     let svcs = dev
-        .GetGattServicesForUuidAsync(GUID::from_u128(SERVICE_UUID_U128))
-        .map_err(|e| format!("GetGattServicesForUuidAsync: {e}"))?
+        .GetGattServicesForUuidWithCacheModeAsync(
+            GUID::from_u128(SERVICE_UUID_U128),
+            BluetoothCacheMode::Uncached,
+        )
+        .map_err(|e| format!("GetGattServicesForUuidWithCacheModeAsync: {e}"))?
         .get()
-        .map_err(|e| format!("GetGattServicesForUuidAsync.get: {e}"))?;
+        .map_err(|e| format!("GetGattServicesForUuidWithCacheModeAsync.get: {e}"))?;
     let svcs_status = svcs.Status().map_err(|e| e.to_string())?;
     let svc_list = svcs.Services().map_err(|e| e.to_string())?;
     if svcs_status != GattCommunicationStatus::Success || svc_list.Size().unwrap_or(0) == 0 {
         return Err(format!(
-            "未在对端找到 ZTransfer GATT 服务 0xFE74 (status={svcs_status:?}, count={})",
+            "未在对端找到 ZTransfer GATT 服务 0xFE74 (status={svcs_status:?}, count={}, addr_type={primary_type:?})",
             svc_list.Size().unwrap_or(0)
         ));
     }
     let svc = svc_list.GetAt(0).map_err(|e| e.to_string())?;
 
-    ble_debug_log("step=3 GetCharacteristicsForUuidAsync(PAIRING)");
+    ble_debug_log("step=3 GetCharacteristicsForUuidWithCacheModeAsync(PAIRING, Uncached)");
     let chars = svc
-        .GetCharacteristicsForUuidAsync(GUID::from_u128(PAIRING_CHAR_UUID_U128))
-        .map_err(|e| format!("GetCharacteristicsForUuidAsync: {e}"))?
+        .GetCharacteristicsForUuidWithCacheModeAsync(
+            GUID::from_u128(PAIRING_CHAR_UUID_U128),
+            BluetoothCacheMode::Uncached,
+        )
+        .map_err(|e| format!("GetCharacteristicsForUuidWithCacheModeAsync: {e}"))?
         .get()
-        .map_err(|e| format!("GetCharacteristicsForUuidAsync.get: {e}"))?;
+        .map_err(|e| format!("GetCharacteristicsForUuidWithCacheModeAsync.get: {e}"))?;
     let char_list = chars.Characteristics().map_err(|e| e.to_string())?;
     if char_list.Size().unwrap_or(0) == 0 {
         return Err("未找到对端 PAIRING 特征值".into());
@@ -1084,6 +1160,10 @@ fn run_windows_ble_client_exchange(
 
     ble_debug_log("step=5 writing initial DirectLinkPacket");
     write_pkt(&initial_pkt)?;
+    // Show the 6-digit PIN banner ONLY now that the peer has confirmed receiving PinDirectStart!
+    if let Some((sid, pin_disp)) = deferred_pin {
+        engine.ble_activate_outbound_pin(sid, pin_disp, target_nickname.clone());
+    }
     ble_debug_log("step=6 initial packet sent! waiting for peer reply...");
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(125);

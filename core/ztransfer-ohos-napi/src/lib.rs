@@ -366,6 +366,14 @@ fn dispatch(cmd: &str, payload_json: &str) -> Result<Value, String> {
             eng.reject_pairing(sid);
             Ok(json!({ "rejected": true }))
         }
+        "cancel_outbound_pairing" => {
+            let guard = engine_slot().lock().unwrap();
+            let eng = guard
+                .as_ref()
+                .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
+            eng.cancel_outbound_pairing();
+            Ok(json!({ "cancelled": true }))
+        }
         "decide_incoming_transfer" => {
             let args: DecideTransferArgs =
                 serde_json::from_str(payload_json).map_err(|e| format!("bad decide args: {e}"))?;

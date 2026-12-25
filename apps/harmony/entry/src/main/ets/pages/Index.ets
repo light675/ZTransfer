@@ -559,9 +559,30 @@ struct Index {
               .padding({ left: 16, right: 16, top: 8, bottom: 8 })
               .backgroundColor('#0D1117')
               .borderRadius(10)
-            Text('2 分钟内有效 · 输错 5 次作废')
-              .fontSize(11)
-              .fontColor('#8B9BB0')
+            Row({ space: 10 }) {
+              Text('2 分钟内有效 · 输错 5 次作废')
+                .fontSize(11)
+                .fontColor('#8B9BB0')
+                .layoutWeight(1)
+              Button('取消发送')
+                .fontSize(12)
+                .backgroundColor('#3A1D1F')
+                .fontColor('#FF7B72')
+                .onClick(() => {
+                  try {
+                    this.bridge.cancelOutboundPairing();
+                  } catch {
+                    // Ignore
+                  }
+                  if (this.directLink) {
+                    this.directLink.teardownTemporaryNetwork();
+                  }
+                  this.pendingBleSendPaths = [];
+                  this.toastMessage = '已取消当前发送请求';
+                  this.refreshState();
+                })
+            }
+            .width('100%')
           }
           .width('100%')
           .padding(14)
@@ -569,67 +590,116 @@ struct Index {
           .backgroundColor('#17263A')
         }
 
-        // Incoming 6-Digit PIN Entry Prompts (Receiver - unified LAN + BLE)
+        // Incoming 6-Digit PIN Entry Prompts (Receiver - unified LAN + BLE, single-focus mutual exclusion)
         ForEach(this.pendingPairings, (p: PendingPairingView) => {
-          Column({ space: 8 }) {
-            Text(`${p.session_id.startsWith('ble-') ? '[蓝牙直连] ' : ''}「${p.initiator_nickname}」请求连接：${p.preview.summary || '文件'} (${this.formatBytes(p.preview.total_bytes)})`)
-              .fontSize(14)
-              .fontWeight(FontWeight.Medium)
-              .fontColor('#EEF3F8')
-            TextInput({ placeholder: '输入对方显示的 6 位数字配对码', text: this.pinInput })
-              .type(InputType.Number)
-              .maxLength(6)
-              .backgroundColor('#0D1117')
-              .fontColor('#FFFFFF')
-              .onChange((v: string) => {
-                this.pinInput = v;
-              })
-            Row({ space: 8 }) {
-              Toggle({ type: ToggleType.Switch, isOn: this.pinTrustLongTerm })
-                .onChange((on: boolean) => {
-                  this.pinTrustLongTerm = on;
-                })
-              Text('长期信任此设备（下次免输码）')
-                .fontSize(12)
-                .fontColor('#8B9BB0')
-            }
-            Row({ space: 10 }) {
-              Button('确认连接')
-                .layoutWeight(1)
-                .backgroundColor('#2F81F7')
-                .onClick(async () => {
-                  try {
-                    if (p.session_id.startsWith('ble-') && this.directLink) {
-                      await this.directLink.submitIncomingBlePin(p.session_id, this.pinInput, this.pinTrustLongTerm);
-                    } else {
-                      this.bridge.submitPairingPin(p.session_id, this.pinInput, this.pinTrustLongTerm);
+          if (this.activeOutboundPin) {
+            Column({ space: 8 }) {
+              Text(`「${p.initiator_nickname}」也向你发起了连接请求`)
+                .fontSize(13)
+                .fontColor('#EEF3F8')
+                .width('100%')
+              Row({ space: 8 }) {
+                Button('取消我的发送，改为接收')
+                  .layoutWeight(1)
+                  .fontSize(12)
+                  .backgroundColor('#2F81F7')
+                  .onClick(() => {
+                    try {
+                      this.bridge.cancelOutboundPairing();
+                    } catch {
+                      // Ignore
                     }
-                    this.pinInput = '';
-                    this.toastMessage = '已提交 6 位配对码，正在完成加密核验...';
+                    if (this.directLink) {
+                      this.directLink.teardownTemporaryNetwork();
+                    }
+                    this.pendingBleSendPaths = [];
                     this.refreshState();
-                  } catch (e) {
-                    this.toastMessage = `配对码校验失败：${e instanceof Error ? e.message : String(e)}`;
-                  }
-                })
-              Button('拒绝')
-                .backgroundColor('#3A1D1F')
-                .fontColor('#FF7B72')
-                .onClick(() => {
-                  try {
-                    this.bridge.rejectPairing(p.session_id);
-                  } catch {
-                    // Ignore
-                  }
-                  this.toastMessage = '已拒绝配对请求';
-                  this.refreshState();
-                })
+                  })
+                Button('拒绝对方')
+                  .fontSize(12)
+                  .backgroundColor('#3A1D1F')
+                  .fontColor('#FF7B72')
+                  .onClick(async () => {
+                    if (p.session_id.startsWith('ble-') && this.directLink) {
+                      await this.directLink.rejectIncomingBlePin(p.session_id);
+                    } else {
+                      this.bridge.rejectPairing(p.session_id);
+                    }
+                    this.toastMessage = '已拒绝对方配对请求';
+                    this.refreshState();
+                  })
+              }
+              .width('100%')
             }
             .width('100%')
+            .padding(12)
+            .borderRadius(12)
+            .backgroundColor('#1C2531')
+          } else {
+            Column({ space: 8 }) {
+              Text(`${p.session_id.startsWith('ble-') ? '[蓝牙直连] ' : ''}「${p.initiator_nickname}」请求连接：${p.preview.summary || '文件'} (${this.formatBytes(p.preview.total_bytes)})`)
+                .fontSize(14)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#EEF3F8')
+              TextInput({ placeholder: '输入对方显示的 6 位数字配对码', text: this.pinInput })
+                .type(InputType.Number)
+                .maxLength(6)
+                .backgroundColor('#0D1117')
+                .fontColor('#FFFFFF')
+                .onChange((v: string) => {
+                  this.pinInput = v;
+                })
+              Row({ space: 8 }) {
+                Toggle({ type: ToggleType.Switch, isOn: this.pinTrustLongTerm })
+                  .onChange((on: boolean) => {
+                    this.pinTrustLongTerm = on;
+                  })
+                Text('长期信任此设备（下次免输码）')
+                  .fontSize(12)
+                  .fontColor('#8B9BB0')
+              }
+              Row({ space: 10 }) {
+                Button('确认连接')
+                  .layoutWeight(1)
+                  .backgroundColor('#2F81F7')
+                  .onClick(async () => {
+                    try {
+                      if (p.session_id.startsWith('ble-') && this.directLink) {
+                        await this.directLink.submitIncomingBlePin(p.session_id, this.pinInput, this.pinTrustLongTerm);
+                      } else {
+                        this.bridge.submitPairingPin(p.session_id, this.pinInput, this.pinTrustLongTerm);
+                      }
+                      this.pinInput = '';
+                      this.toastMessage = '已提交 6 位配对码，正在完成加密核验...';
+                      this.refreshState();
+                    } catch (e) {
+                      this.toastMessage = `配对码校验失败：${e instanceof Error ? e.message : String(e)}`;
+                    }
+                  })
+                Button('拒绝')
+                  .backgroundColor('#3A1D1F')
+                  .fontColor('#FF7B72')
+                  .onClick(async () => {
+                    try {
+                      if (p.session_id.startsWith('ble-') && this.directLink) {
+                        await this.directLink.rejectIncomingBlePin(p.session_id);
+                      } else {
+                        this.bridge.rejectPairing(p.session_id);
+                      }
+                    } catch {
+                      // Ignore
+                    }
+                    this.toastMessage = '已拒绝配对请求';
+                    this.refreshState();
+                  })
+              }
+              .width('100%')
+            }
+            .width('100%')
+            .padding(12)
+            .borderRadius(12)
+            .backgroundColor('#1C2531')
           }
-          .width('100%')
-          .padding(12)
-          .borderRadius(12)
-          .backgroundColor('#1C2531')
         }, (p: PendingPairingView) => p.session_id)
 
         // Incoming Transfer Confirmation Cards (Receiver)
