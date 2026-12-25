@@ -17,8 +17,10 @@
 /apps/harmony/build/
 /apps/harmony/*/build/
 /apps/harmony/entry/libs/
+/apps/harmony/.sign/
 /apps/harmony/local.properties
 /apps/harmony/.idea/
+/apps/windows/src-tauri/gen/
 
 # Signing material, keys, certificates, credentials, pairing secrets (NEVER commit)
 *.p12
