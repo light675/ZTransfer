@@ -90,6 +90,13 @@ struct BleEvalPeerArgs {
 }
 
 #[derive(Deserialize)]
+struct BleIngestMfrArgs {
+    mfr_hex: String,
+    ble_address: String,
+    rssi_dbm: i16,
+}
+
+#[derive(Deserialize)]
 struct BleTrustedOfferArgs {
     trusted_peer_fp: String,
     hosted_creds: Option<DirectApCredentials>,
@@ -212,6 +219,29 @@ fn dispatch(cmd: &str, payload_json: &str) -> Result<Value, String> {
                 .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
             let peer =
                 eng.ble_evaluate_and_record_peer(&args.info, &args.ble_address, args.rssi_dbm);
+            serde_json::to_value(peer).map_err(|e| e.to_string())
+        }
+        "ble_mfr_beacon_hex" => {
+            let args: BleLocalInfoArgs = serde_json::from_str(payload_json)
+                .map_err(|e| format!("bad ble beacon args: {e}"))?;
+            let guard = engine_slot().lock().unwrap();
+            let eng = guard
+                .as_ref()
+                .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
+            let hex_opt = eng
+                .ble_mfr_beacon_bytes(args.can_host_ap, args.can_join_ap)
+                .map(hex::encode);
+            Ok(json!({ "mfr_hex": hex_opt }))
+        }
+        "ble_ingest_mfr_beacon" => {
+            let args: BleIngestMfrArgs = serde_json::from_str(payload_json)
+                .map_err(|e| format!("bad ble ingest args: {e}"))?;
+            let raw = hex::decode(&args.mfr_hex).map_err(|e| format!("bad mfr_hex: {e}"))?;
+            let guard = engine_slot().lock().unwrap();
+            let eng = guard
+                .as_ref()
+                .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
+            let peer = eng.ble_ingest_mfr_beacon(&raw, &args.ble_address, args.rssi_dbm);
             serde_json::to_value(peer).map_err(|e| e.to_string())
         }
         "ble_generate_ap_identity" => {

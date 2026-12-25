@@ -116,7 +116,9 @@ function renderDirectLinkStatus(dl) {
   } else {
     banner.classList.add('hidden');
   }
-  if (dl.ble_ready) {
+  if (dl.ble_diag) {
+    bleHint.textContent = dl.ble_diag;
+  } else if (dl.ble_ready) {
     bleHint.textContent = '蓝牙已就绪 · 点击即组网';
   } else if (dl.ble_error) {
     bleHint.textContent = `蓝牙未就绪：${dl.ble_error}`;

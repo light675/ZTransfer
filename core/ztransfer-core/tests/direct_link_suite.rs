@@ -4,8 +4,9 @@
 use tempfile::TempDir;
 use ztransfer_core::crypto::{now_unix_secs, DeviceIdentity};
 use ztransfer_core::direct_link::{
-    build_ble_device_info, evaluate_ble_peer, generate_temp_ap_identity, open_credentials,
-    seal_credentials, DirectApCredentials, DirectApRole, DirectLinkAction, DirectLinkCoordinator,
+    build_ble_device_info, decode_ble_mfr_beacon, encode_ble_mfr_beacon, evaluate_ble_peer,
+    generate_temp_ap_identity, open_credentials, seal_credentials, DirectApCredentials,
+    DirectApRole, DirectLinkAction, DirectLinkCoordinator,
 };
 use ztransfer_core::discovery::VisibilityMode;
 use ztransfer_core::pake::TransferPreview;
@@ -275,4 +276,74 @@ fn test_ble_trusted_zero_pin_role_swap_and_aead_tamper_rejection() {
             .ssid,
         "DIRECT-ZT-ABCD"
     );
+}
+
+#[test]
+fn test_compact_ble_mfr_beacon_zero_connect_discovery_and_privacy() {
+    let now = now_unix_secs();
+    let secret = [55u8; 32];
+    let trusted_peer = PairedPeer {
+        peer_fingerprint: "b".repeat(64),
+        display_name: "天选6Pro".into(),
+        session_id: "s-mfr".into(),
+        session_secret: secret,
+        paired_at: now,
+        trusted: true,
+        auto_accept: false,
+        default_save_dir: None,
+    };
+
+    // 1) Everyone beacon fits cleanly in <= 22 bytes (<= 29 bytes total BLE legacy ADV PDU)
+    let pub_bytes = encode_ble_mfr_beacon(
+        VisibilityMode::Everyone,
+        "1122334455667788",
+        "我的鸿蒙手机Nova14",
+        true,
+        true,
+        51234,
+        &[],
+        now,
+    )
+    .unwrap();
+    assert!(pub_bytes.len() <= 22);
+    let decoded =
+        decode_ble_mfr_beacon(&pub_bytes, "123456789", -48, "9988776655443322", &[], now).unwrap();
+    assert_eq!(decoded.nickname, "我的鸿蒙");
+    assert_eq!(decoded.https_port, 51234);
+    assert!(!decoded.trusted);
+    assert!(decoded.can_host_ap);
+
+    // Self-beacon MUST be ignored.
+    assert!(
+        decode_ble_mfr_beacon(&pub_bytes, "123456789", -48, "1122334455667788", &[], now).is_none()
+    );
+
+    // 2) TrustedOnly beacon hides nickname from strangers, recognized ONLY by trusted peer!
+    let priv_bytes = encode_ble_mfr_beacon(
+        VisibilityMode::TrustedOnly,
+        "1122334455667788",
+        "HiddenName",
+        true,
+        true,
+        51234,
+        std::slice::from_ref(&trusted_peer),
+        now,
+    )
+    .unwrap();
+    assert_eq!(priv_bytes.len(), 22);
+    assert!(
+        decode_ble_mfr_beacon(&priv_bytes, "123456789", -50, "9988776655443322", &[], now)
+            .is_none()
+    );
+    let trusted_seen = decode_ble_mfr_beacon(
+        &priv_bytes,
+        "123456789",
+        -50,
+        "9988776655443322",
+        std::slice::from_ref(&trusted_peer),
+        now,
+    )
+    .unwrap();
+    assert!(trusted_seen.trusted);
+    assert_eq!(trusted_seen.nickname, "天选6Pro");
 }

@@ -1482,6 +1482,7 @@ dependencies = [
 name = "ztransfer-ohos-napi"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "serde",
  "serde_json",
  "tokio",

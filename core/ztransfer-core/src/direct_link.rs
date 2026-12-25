@@ -38,6 +38,14 @@ use uuid::Uuid;
 const DIRECT_AP_AEAD_INFO: &[u8] = b"ztransfer-direct-ap-aead-v1";
 const TEMP_AP_TTL_SECS: i64 = 180;
 
+/// Bluetooth SIG custom Manufacturer Company ID (`0x5A54` = "ZT") used for
+/// zero-connect compact BLE discovery beacons that fit inside 31-byte legacy ADV packets.
+pub const ZTRANSFER_BLE_MFR_COMPANY_ID: u16 = 0x5A54;
+const BLE_MFR_MAGIC: [u8; 2] = [0x5A, 0x54];
+const BLE_MFR_VERSION: u8 = 0x02;
+const BLE_MFR_HEADER_LEN: usize = 10;
+const BLE_MFR_MAX_PAYLOAD_LEN: usize = 12;
+
 /// Device capabilities & visibility-filtered metadata read from `ZTRANSFER_BLE_INFO_CHAR_UUID`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BleDeviceInfo {
@@ -384,6 +392,174 @@ pub fn evaluate_ble_peer(
             last_seen_unix: now_unix,
         }),
         (VisibilityMode::TrustedOnly, None) | (VisibilityMode::Invisible, None) => None,
+    }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &[u8] {
+    if s.len() <= max_bytes {
+        return s.as_bytes();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s.as_bytes()[..end]
+}
+
+/// Encode a compact 10..=22 byte BLE ManufacturerData beacon (for Company ID `0x5A54`)
+/// that fits cleanly inside a standard 31-byte legacy BLE advertising packet (zero GATT
+/// connection required for discovery!).
+///
+/// Layout:
+/// - `[0..2]`: magic `0x5A, 0x54` ("ZT")
+/// - `[2]`: version `0x02`
+/// - `[3]`: flags (`bits 0..2`: 0=Everyone, 1=TrustedOnly; `bit 2`: can_host_ap; `bit 3`: can_join_ap)
+/// - `[4..8]`: first 4 bytes of ephemeral_id
+/// - `[8..10]`: https_port (big-endian u16)
+/// - `[10..22]`:
+///   - `Everyone`: UTF-8 nickname truncated cleanly to `<= 12` bytes
+///   - `TrustedOnly`: exact 12-byte rotating anonymous HMAC trust tag
+#[allow(clippy::too_many_arguments)]
+pub fn encode_ble_mfr_beacon(
+    mode: VisibilityMode,
+    ephemeral_id: &str,
+    nickname: &str,
+    can_host_ap: bool,
+    can_join_ap: bool,
+    https_port: u16,
+    trusted_peers: &[PairedPeer],
+    now_unix: i64,
+) -> Option<Vec<u8>> {
+    if mode == VisibilityMode::Invisible {
+        return None;
+    }
+    let ephem_raw = hex::decode(ephemeral_id).unwrap_or_default();
+    let mut ephem4 = [0u8; 4];
+    for (i, b) in ephem_raw.iter().take(4).enumerate() {
+        ephem4[i] = *b;
+    }
+
+    let mut flags: u8 = match mode {
+        VisibilityMode::Everyone => 0x00,
+        VisibilityMode::TrustedOnly => 0x01,
+        VisibilityMode::Invisible => return None,
+    };
+    if can_host_ap {
+        flags |= 0x04;
+    }
+    if can_join_ap {
+        flags |= 0x08;
+    }
+
+    let mut out = Vec::with_capacity(BLE_MFR_HEADER_LEN + BLE_MFR_MAX_PAYLOAD_LEN);
+    out.extend_from_slice(&BLE_MFR_MAGIC);
+    out.push(BLE_MFR_VERSION);
+    out.push(flags);
+    out.extend_from_slice(&ephem4);
+    out.extend_from_slice(&https_port.to_be_bytes());
+
+    match mode {
+        VisibilityMode::Everyone => {
+            let trimmed = nickname.trim();
+            let slice = truncate_utf8_bytes(trimmed, BLE_MFR_MAX_PAYLOAD_LEN);
+            out.extend_from_slice(slice);
+        }
+        VisibilityMode::TrustedOnly => {
+            let trusted: Vec<&PairedPeer> = trusted_peers.iter().filter(|p| p.trusted).collect();
+            if trusted.is_empty() {
+                return None;
+            }
+            let slot = now_unix / TRUSTED_TAG_SLOT_SECS;
+            // Rotate across multiple trusted peers every 4 seconds so all trusted peers can see us.
+            let idx = ((now_unix.max(0) as usize) / 4) % trusted.len();
+            let tag_hex = compute_trusted_tag(&trusted[idx].session_secret, slot);
+            if let Ok(tag_bytes) = hex::decode(&tag_hex) {
+                out.extend_from_slice(&tag_bytes[..tag_bytes.len().min(BLE_MFR_MAX_PAYLOAD_LEN)]);
+            }
+        }
+        VisibilityMode::Invisible => return None,
+    }
+
+    Some(out)
+}
+
+/// Decode a raw ManufacturerData payload received under Company ID `0x5A54` and evaluate
+/// visibility/trust without needing any GATT connection.
+pub fn decode_ble_mfr_beacon(
+    mfr_bytes: &[u8],
+    ble_address: &str,
+    rssi_dbm: i16,
+    local_ephemeral_id: &str,
+    trusted_peers: &[PairedPeer],
+    now_unix: i64,
+) -> Option<BleDiscoveredPeer> {
+    if mfr_bytes.len() < BLE_MFR_HEADER_LEN || mfr_bytes[0..2] != BLE_MFR_MAGIC {
+        return None;
+    }
+    if mfr_bytes[2] != BLE_MFR_VERSION {
+        return None;
+    }
+    let flags = mfr_bytes[3];
+    let mode = match flags & 0x03 {
+        0x00 => VisibilityMode::Everyone,
+        0x01 => VisibilityMode::TrustedOnly,
+        _ => return None,
+    };
+    let can_host_ap = (flags & 0x04) != 0;
+    let can_join_ap = (flags & 0x08) != 0;
+    let ephem4_hex = hex::encode(&mfr_bytes[4..8]);
+    if local_ephemeral_id.starts_with(&ephem4_hex) {
+        return None;
+    }
+    let https_port = u16::from_be_bytes([mfr_bytes[8], mfr_bytes[9]]);
+    let tail = &mfr_bytes[BLE_MFR_HEADER_LEN..];
+
+    match mode {
+        VisibilityMode::Everyone => {
+            let nick = String::from_utf8_lossy(tail).trim().to_string();
+            let display = if nick.is_empty() {
+                "附近 ZTransfer 设备".to_string()
+            } else {
+                nick
+            };
+            Some(BleDiscoveredPeer {
+                id: format!("ble-mfr:{ephem4_hex}"),
+                ble_address: ble_address.to_string(),
+                nickname: display,
+                rssi_dbm,
+                trusted: false,
+                trusted_fingerprint: None,
+                can_host_ap,
+                can_join_ap,
+                https_port,
+                last_seen_unix: now_unix,
+            })
+        }
+        VisibilityMode::TrustedOnly => {
+            if tail.len() != BLE_MFR_MAX_PAYLOAD_LEN {
+                return None;
+            }
+            let tag_hex = hex::encode(tail);
+            let slot = now_unix / TRUSTED_TAG_SLOT_SECS;
+            let matched = trusted_peers.iter().filter(|p| p.trusted).find(|peer| {
+                [-1i64, 0, 1]
+                    .iter()
+                    .any(|d| compute_trusted_tag(&peer.session_secret, slot + d) == tag_hex)
+            })?;
+            Some(BleDiscoveredPeer {
+                id: format!("ble-trusted:{}", &matched.peer_fingerprint[..16]),
+                ble_address: ble_address.to_string(),
+                nickname: matched.display_name.clone(),
+                rssi_dbm,
+                trusted: true,
+                trusted_fingerprint: Some(matched.peer_fingerprint.clone()),
+                can_host_ap,
+                can_join_ap,
+                https_port,
+                last_seen_unix: now_unix,
+            })
+        }
+        VisibilityMode::Invisible => None,
     }
 }
 

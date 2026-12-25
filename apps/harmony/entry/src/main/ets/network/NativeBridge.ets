@@ -209,6 +209,16 @@ interface BleEvalPeerPayload {
   rssi_dbm: number;
 }
 
+interface BleIngestMfrPayload {
+  mfr_hex: string;
+  ble_address: string;
+  rssi_dbm: number;
+}
+
+interface BleMfrBeaconResult {
+  mfr_hex?: string;
+}
+
 interface BleBuildCredsPayload {
   role: DirectApRole;
   ssid: string;
@@ -362,6 +372,25 @@ export class NativeZTransferBridge {
       rssi_dbm: rssiDbm
     };
     const res = callNative<BleDiscoveredPeer | null>('ble_evaluate_peer', JSON.stringify(payload));
+    return res ?? undefined;
+  }
+
+  bleMfrBeaconHex(canHostAp: boolean, canJoinAp: boolean): string | undefined {
+    const payload: BleLocalInfoPayload = {
+      can_host_ap: canHostAp,
+      can_join_ap: canJoinAp
+    };
+    const res = callNative<BleMfrBeaconResult>('ble_mfr_beacon_hex', JSON.stringify(payload));
+    return res.mfr_hex ?? undefined;
+  }
+
+  bleIngestMfrBeacon(mfrHex: string, bleAddress: string, rssiDbm: number): BleDiscoveredPeer | undefined {
+    const payload: BleIngestMfrPayload = {
+      mfr_hex: mfrHex,
+      ble_address: bleAddress,
+      rssi_dbm: rssiDbm
+    };
+    const res = callNative<BleDiscoveredPeer | null>('ble_ingest_mfr_beacon', JSON.stringify(payload));
     return res ?? undefined;
   }
 

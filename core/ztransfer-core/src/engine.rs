@@ -10,9 +10,9 @@ use crate::client::{
 use crate::compression::scan_transfer_inputs;
 use crate::crypto::{now_unix_secs, DeviceIdentity};
 use crate::direct_link::{
-    build_ble_device_info, evaluate_ble_peer, generate_temp_ap_identity, BleDeviceInfo,
-    BleDiscoveredPeer, DirectApCredentials, DirectApRole, DirectLinkAction, DirectLinkCoordinator,
-    DirectLinkPacket,
+    build_ble_device_info, decode_ble_mfr_beacon, encode_ble_mfr_beacon, evaluate_ble_peer,
+    generate_temp_ap_identity, BleDeviceInfo, BleDiscoveredPeer, DirectApCredentials, DirectApRole,
+    DirectLinkAction, DirectLinkCoordinator, DirectLinkPacket,
 };
 use crate::discovery::{
     DiscoveredDevice, LanDiscoveryService, VisibilityMode, DEFAULT_DISCOVERY_MCAST_ADDR,
@@ -313,6 +313,40 @@ impl ZTransferEngine {
         let peers = self.store.list_paired_peers().unwrap_or_default();
         let evaluated = evaluate_ble_peer(
             info,
+            ble_address,
+            rssi_dbm,
+            self.discovery.ephemeral_id(),
+            &peers,
+            now_unix_secs(),
+        )?;
+        self.direct_link.upsert_ble_peer(evaluated.clone());
+        Some(evaluated)
+    }
+
+    pub fn ble_mfr_beacon_bytes(&self, can_host_ap: bool, can_join_ap: bool) -> Option<Vec<u8>> {
+        let peers = self.store.list_paired_peers().unwrap_or_default();
+        let nick = self.nickname.read().unwrap().clone();
+        encode_ble_mfr_beacon(
+            self.discovery.visibility(),
+            self.discovery.ephemeral_id(),
+            &nick,
+            can_host_ap,
+            can_join_ap,
+            self.listen_port(),
+            &peers,
+            now_unix_secs(),
+        )
+    }
+
+    pub fn ble_ingest_mfr_beacon(
+        &self,
+        mfr_bytes: &[u8],
+        ble_address: &str,
+        rssi_dbm: i16,
+    ) -> Option<BleDiscoveredPeer> {
+        let peers = self.store.list_paired_peers().unwrap_or_default();
+        let evaluated = decode_ble_mfr_beacon(
+            mfr_bytes,
             ble_address,
             rssi_dbm,
             self.discovery.ephemeral_id(),

@@ -54,7 +54,8 @@ struct Index {
     role: 'none',
     ssid: '',
     peerNickname: '',
-    detail: ''
+    detail: '',
+    bleDiag: '蓝牙初始化中...'
   };
   @State savedGalleryIds: string[] = [];
   @State initError: string = '';
@@ -379,6 +380,9 @@ struct Index {
               .onSubmit(() => {
                 try {
                   this.bridge.setNickname(this.nickname);
+                  if (this.directLink) {
+                    this.directLink.refreshAdvertisingPayload();
+                  }
                   this.toastMessage = `已更新设备昵称：${this.nickname}`;
                 } catch {
                   // Ignore before init
@@ -811,8 +815,12 @@ struct Index {
             .fontColor('#79C0FF')
             .width('100%')
             .margin({ top: 6 })
+          Text(`蓝牙状态：${this.directNetStatus.bleDiag}`)
+            .fontSize(11)
+            .fontColor('#8B9BB0')
+            .width('100%')
           if (this.blePeers.length === 0) {
-            Text('正在蓝牙扫描附近 ZTransfer 设备（请确保双方均已开启蓝牙）...')
+            Text('正在扫描附近 ZTransfer 蓝牙信标（请确保双方均已开启蓝牙）...')
               .fontSize(11)
               .fontColor('#8B9BB0')
               .width('100%')

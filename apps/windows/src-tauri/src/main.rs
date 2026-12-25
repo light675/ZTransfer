@@ -16,7 +16,8 @@ use std::sync::{Arc, Mutex};
 use tauri::{DragDropEvent, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 use windows_radio::{
-    initiate_windows_ble_send, submit_windows_ble_pin, DirectLinkUiStatus, WindowsRadioController,
+    initiate_windows_ble_send, refresh_windows_ble_beacon, submit_windows_ble_pin,
+    DirectLinkUiStatus, WindowsRadioController,
 };
 use ztransfer_core::discovery::{VisibilityMode, DEFAULT_DISCOVERY_PORT};
 use ztransfer_core::engine::{EngineStateSnapshot, ZTransferEngine};
@@ -192,12 +193,14 @@ async fn pick_receive_dir(
 fn set_visibility(state: State<'_, DesktopState>, mode: String) -> Result<(), String> {
     let parsed = VisibilityMode::parse(&mode).ok_or_else(|| format!("无效可见性模式: {mode}"))?;
     state.engine.set_visibility(parsed);
+    refresh_windows_ble_beacon(&state.radio, &state.engine);
     Ok(())
 }
 
 #[tauri::command]
 fn set_nickname(state: State<'_, DesktopState>, nickname: String) {
     state.engine.set_nickname(nickname);
+    refresh_windows_ble_beacon(&state.radio, &state.engine);
 }
 
 #[tauri::command]
