@@ -1,0 +1,518 @@
+// Copyright 2026 ZTransfer Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! Unified high-level `ZTransferEngine` facade shared by BOTH Windows (Tauri) and
+//! HarmonyOS (Rust N-API `.so`). Zero duplicated protocol or UI-state logic.
+
+use crate::client::{
+    complete_pin_pairing, initiate_pin_pairing, TransferProgress, ZTransferClient,
+};
+use crate::compression::scan_transfer_inputs;
+use crate::crypto::{now_unix_secs, DeviceIdentity};
+use crate::discovery::{
+    DiscoveredDevice, LanDiscoveryService, VisibilityMode, DEFAULT_DISCOVERY_MCAST_ADDR,
+};
+use crate::error::{CoreError, Result};
+use crate::fault::FaultInjector;
+use crate::pake::{
+    format_pin, generate_6_digit_pin, PendingPairingView, TransferPreview, PAIRING_PIN_TTL_SECS,
+};
+use crate::protocol::{ConflictPolicy, FileManifest, TransferStatus, DEFAULT_CHUNK_SIZE};
+use crate::server::{start_server, AcceptPolicy, RunningServer, ServerConfig};
+use crate::storage::available_disk_space;
+use crate::store::StateStore;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrustedPeerView {
+    pub fingerprint: String,
+    pub fingerprint_short: String,
+    pub nickname: String,
+    pub trusted: bool,
+    pub auto_accept: bool,
+    pub default_save_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingIncomingTransferView {
+    pub request_id: String,
+    pub peer_fingerprint: String,
+    pub peer_nickname: String,
+    pub relative_path: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveOutboundPin {
+    pub session_id: String,
+    pub pin_display: String,
+    pub target_nickname: String,
+    pub expires_at_unix: i64,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveTransferView {
+    pub transfer_id: String,
+    pub direction: String,
+    pub title: String,
+    pub committed_bytes: u64,
+    pub total_bytes: u64,
+    pub bytes_per_sec: f64,
+    pub compression_saved_bytes: u64,
+    pub status: String,
+    pub final_path: Option<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineStateSnapshot {
+    pub nickname: String,
+    pub visibility: VisibilityMode,
+    pub listen_port: u16,
+    pub receive_dir: String,
+    pub free_space_bytes: u64,
+    pub nearby_devices: Vec<DiscoveredDevice>,
+    pub trusted_peers: Vec<TrustedPeerView>,
+    pub pending_pairings: Vec<PendingPairingView>,
+    pub pending_incoming_transfers: Vec<PendingIncomingTransferView>,
+    pub active_outbound_pin: Option<ActiveOutboundPin>,
+    pub transfers: Vec<LiveTransferView>,
+}
+
+pub struct ZTransferEngine {
+    pub identity: DeviceIdentity,
+    pub store: StateStore,
+    receive_dir: Arc<RwLock<PathBuf>>,
+    nickname: Arc<RwLock<String>>,
+    server: RunningServer,
+    discovery: LanDiscoveryService,
+    approved_manifests: Arc<Mutex<HashMap<String, bool>>>,
+    pending_incoming: Arc<Mutex<Vec<PendingIncomingTransferView>>>,
+    active_outbound_pin: Arc<Mutex<Option<ActiveOutboundPin>>>,
+    outbound_transfers: Arc<Mutex<HashMap<String, LiveTransferView>>>,
+    cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+}
+
+impl ZTransferEngine {
+    /// Boot a complete local ZTransfer node (identity + SQLite WAL + mTLS 1.3 server + LAN discovery).
+    pub async fn start(
+        data_dir: PathBuf,
+        receive_dir: PathBuf,
+        initial_nickname: String,
+        discovery_port: u16,
+    ) -> Result<Self> {
+        std::fs::create_dir_all(&data_dir)?;
+        std::fs::create_dir_all(&receive_dir)?;
+
+        let identity =
+            DeviceIdentity::load_or_generate(&data_dir.join("identity.json"), &initial_nickname)?;
+        let store = StateStore::open(&data_dir.join("state.db"))?;
+        let receive_dir_arc = Arc::new(RwLock::new(receive_dir.clone()));
+        let nickname_arc = Arc::new(RwLock::new(identity.display_name.clone()));
+
+        let approved_manifests = Arc::new(Mutex::new(HashMap::<String, bool>::new()));
+        let pending_incoming = Arc::new(Mutex::new(Vec::<PendingIncomingTransferView>::new()));
+
+        let app_clone = approved_manifests.clone();
+        let pend_clone = pending_incoming.clone();
+        let store_for_cb = store.clone();
+        let policy =
+            AcceptPolicy::Callback(Arc::new(move |manifest: &FileManifest, peer_fp: &str| {
+                let key = format!("{peer_fp}:{}", manifest.file_version_hash);
+                if let Some(&allowed) = app_clone.lock().unwrap().get(&key) {
+                    return if allowed {
+                        Ok(())
+                    } else {
+                        Err("接收方已拒绝此次传输".into())
+                    };
+                }
+                let peer_nick = store_for_cb
+                    .get_paired_peer(peer_fp)
+                    .ok()
+                    .flatten()
+                    .map(|p| p.display_name)
+                    .unwrap_or_else(|| "附近设备".to_string());
+                let mut q = pend_clone.lock().unwrap();
+                if !q.iter().any(|r| r.request_id == key) {
+                    q.push(PendingIncomingTransferView {
+                        request_id: key,
+                        peer_fingerprint: peer_fp.to_string(),
+                        peer_nickname: peer_nick,
+                        relative_path: manifest.relative_path.clone(),
+                        size_bytes: manifest.size_bytes,
+                    });
+                }
+                Err("等待接收方在界面确认接收".into())
+            }));
+
+        let server = start_server(ServerConfig {
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            receive_dir,
+            identity: identity.clone(),
+            store: store.clone(),
+            accept_policy: policy,
+            fault_injector: FaultInjector::none(),
+        })
+        .await?;
+
+        let listen_port = server.local_addr.port();
+        let discovery = LanDiscoveryService::start(
+            discovery_port,
+            DEFAULT_DISCOVERY_MCAST_ADDR,
+            VisibilityMode::Everyone,
+            identity.display_name.clone(),
+            listen_port,
+            store.clone(),
+        )
+        .await?;
+
+        Ok(Self {
+            identity,
+            store,
+            receive_dir: receive_dir_arc,
+            nickname: nickname_arc,
+            server,
+            discovery,
+            approved_manifests,
+            pending_incoming,
+            active_outbound_pin: Arc::new(Mutex::new(None)),
+            outbound_transfers: Arc::new(Mutex::new(HashMap::new())),
+            cancel_flags: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    pub fn listen_port(&self) -> u16 {
+        self.server.local_addr.port()
+    }
+
+    pub fn set_visibility(&self, mode: VisibilityMode) {
+        self.discovery.set_visibility(mode);
+    }
+
+    pub fn set_nickname(&self, name: String) {
+        let trimmed = name.trim().to_string();
+        if !trimmed.is_empty() {
+            *self.nickname.write().unwrap() = trimmed.clone();
+            self.discovery.set_nickname(trimmed.clone());
+            self.server.set_nickname(trimmed);
+        }
+    }
+
+    pub fn set_receive_dir(&self, dir: PathBuf) -> Result<u64> {
+        std::fs::create_dir_all(&dir)?;
+        let free = available_disk_space(&dir)?;
+        *self.receive_dir.write().unwrap() = dir.clone();
+        self.server.set_receive_dir(dir);
+        Ok(free)
+    }
+
+    pub fn submit_pairing_pin(
+        &self,
+        session_id: &str,
+        pin: &str,
+        trust_long_term: bool,
+    ) -> Result<()> {
+        self.server.pairing.submit_user_pin(
+            session_id,
+            pin,
+            &self.identity.fingerprint,
+            trust_long_term,
+        )
+    }
+
+    pub fn reject_pairing(&self, session_id: &str) {
+        self.server.pairing.reject_pairing(session_id);
+    }
+
+    pub fn decide_incoming_transfer(&self, request_id: &str, accept: bool) {
+        self.approved_manifests
+            .lock()
+            .unwrap()
+            .insert(request_id.to_string(), accept);
+        self.pending_incoming
+            .lock()
+            .unwrap()
+            .retain(|r| r.request_id != request_id);
+    }
+
+    pub fn set_peer_auto_accept(
+        &self,
+        fingerprint: &str,
+        auto_accept: bool,
+        default_save_dir: Option<&str>,
+    ) -> Result<()> {
+        self.store
+            .set_peer_auto_accept(fingerprint, auto_accept, default_save_dir)
+    }
+
+    pub fn revoke_peer(&self, fingerprint: &str) -> Result<bool> {
+        self.store.revoke_peer(fingerprint)
+    }
+
+    pub fn cancel_transfer(&self, transfer_id: &str) {
+        if let Some(flag) = self.cancel_flags.lock().unwrap().get(transfer_id) {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Initiate sending files/folders to a discovered LAN device.
+    /// - If `trusted_fp` is already paired in SQLite: sends directly over pinned mTLS (no PIN).
+    /// - Otherwise: generates a 6-digit PIN, displays it in `active_outbound_pin`, waits for the
+    ///   receiver to type the 6 digits (SPAKE2 + TLS 1.3 cert binding), and then streams the batch.
+    pub fn start_send_paths(
+        &self,
+        host: String,
+        port: u16,
+        target_nickname: String,
+        trusted_fp: Option<String>,
+        paths: Vec<PathBuf>,
+        trust_long_term: bool,
+    ) -> Result<String> {
+        if paths.is_empty() {
+            return Err(CoreError::InvalidPath("请至少选择一个文件或文件夹".into()));
+        }
+        let addr: SocketAddr = format!("{host}:{port}")
+            .parse()
+            .map_err(|e| CoreError::Transport(format!("无效设备地址 {host}:{port}: {e}")))?;
+
+        let batch_id = Uuid::new_v4().to_string();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.cancel_flags
+            .lock()
+            .unwrap()
+            .insert(batch_id.clone(), cancel_flag.clone());
+
+        let title = if paths.len() == 1 {
+            paths[0]
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("传输任务")
+                .to_string()
+        } else {
+            format!("{} 个项目", paths.len())
+        };
+
+        self.outbound_transfers.lock().unwrap().insert(
+            batch_id.clone(),
+            LiveTransferView {
+                transfer_id: batch_id.clone(),
+                direction: "upload".into(),
+                title: title.clone(),
+                committed_bytes: 0,
+                total_bytes: 0,
+                bytes_per_sec: 0.0,
+                compression_saved_bytes: 0,
+                status: "preparing".into(),
+                final_path: None,
+                last_error: None,
+            },
+        );
+
+        let identity = self.identity.clone();
+        let nickname = self.nickname.read().unwrap().clone();
+        let store = self.store.clone();
+        let pin_slot = self.active_outbound_pin.clone();
+        let out_map = self.outbound_transfers.clone();
+        let bid = batch_id.clone();
+
+        tokio::spawn(async move {
+            let run_res = async {
+                let paths_for_scan = paths.clone();
+                let scanned =
+                    tokio::task::spawn_blocking(move || scan_transfer_inputs(&paths_for_scan))
+                        .await
+                        .map_err(|e| CoreError::Transport(format!("扫描失败: {e}")))??;
+
+                if let Some(v) = out_map.lock().unwrap().get_mut(&bid) {
+                    v.total_bytes = scanned.total_bytes;
+                }
+
+                // Step 1: Resolve paired/trusted client OR run 6-digit PIN SPAKE2 pairing!
+                let existing_peer = match &trusted_fp {
+                    Some(fp) => store.get_paired_peer(fp)?,
+                    None => None,
+                };
+
+                let client = if let Some(peer) = existing_peer {
+                    ZTransferClient::new(
+                        addr,
+                        identity.clone(),
+                        peer.peer_fingerprint,
+                        peer.session_secret,
+                    )?
+                } else {
+                    let pin = generate_6_digit_pin();
+                    let pin_disp = format_pin(&pin);
+                    let preview = TransferPreview {
+                        summary: title.clone(),
+                        file_count: scanned.total_files,
+                        total_bytes: scanned.total_bytes,
+                    };
+                    let (pake, start_resp, observed_fp) =
+                        initiate_pin_pairing(addr, &identity, &nickname, preview, Some(pin))
+                            .await?;
+
+                    *pin_slot.lock().unwrap() = Some(ActiveOutboundPin {
+                        session_id: start_resp.session_id.clone(),
+                        pin_display: pin_disp,
+                        target_nickname: target_nickname.clone(),
+                        expires_at_unix: now_unix_secs() + PAIRING_PIN_TTL_SECS,
+                        status: "请在接收设备输入此 6 位配对码".into(),
+                    });
+
+                    if let Some(v) = out_map.lock().unwrap().get_mut(&bid) {
+                        v.status = "awaiting_pin".into();
+                    }
+
+                    let pair_res = complete_pin_pairing(
+                        addr,
+                        &identity,
+                        pake,
+                        &observed_fp,
+                        Duration::from_secs(PAIRING_PIN_TTL_SECS as u64),
+                        &store,
+                        trust_long_term,
+                    )
+                    .await;
+                    *pin_slot.lock().unwrap() = None;
+                    let (cli, _) = pair_res?;
+                    cli
+                };
+
+                if let Some(v) = out_map.lock().unwrap().get_mut(&bid) {
+                    v.status = "in_progress".into();
+                }
+
+                // Step 2: Upload files/folders with 3-tier adaptive compression & empty dir preservation.
+                // If receiver requires manual confirmation, retry propose politely for up to 90s!
+                let out_for_prog = out_map.clone();
+                let bid_for_prog = bid.clone();
+                let prog_cb = Arc::new(move |p: TransferProgress| {
+                    if let Some(v) = out_for_prog.lock().unwrap().get_mut(&bid_for_prog) {
+                        v.committed_bytes = p.committed_bytes.min(v.total_bytes.max(p.total_bytes));
+                        v.bytes_per_sec = p.bytes_per_sec;
+                    }
+                });
+
+                let mut wait_attempts = 0u32;
+                let summary = loop {
+                    match client
+                        .upload_paths(
+                            bid.clone(),
+                            &paths,
+                            DEFAULT_CHUNK_SIZE,
+                            ConflictPolicy::Rename,
+                            cancel_flag.clone(),
+                            Some(prog_cb.clone()),
+                        )
+                        .await
+                    {
+                        Ok(s) => break s,
+                        Err(CoreError::TransferRejected(msg))
+                            if msg.contains("等待接收方") && wait_attempts < 90 =>
+                        {
+                            wait_attempts += 1;
+                            if let Some(v) = out_map.lock().unwrap().get_mut(&bid) {
+                                v.status = "awaiting_accept".into();
+                            }
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+
+                if let Some(v) = out_map.lock().unwrap().get_mut(&bid) {
+                    v.committed_bytes = summary.total_bytes;
+                    v.total_bytes = summary.total_bytes;
+                    v.compression_saved_bytes = summary.compression_saved_bytes;
+                    v.status = "completed".into();
+                    v.final_path = summary.resolved_root_folder;
+                }
+                Ok::<(), CoreError>(())
+            }
+            .await;
+
+            if let Err(err) = run_res {
+                *pin_slot.lock().unwrap() = None;
+                if let Some(v) = out_map.lock().unwrap().get_mut(&bid) {
+                    v.status = "failed".into();
+                    v.last_error = Some(err.to_string());
+                }
+            }
+        });
+
+        Ok(batch_id)
+    }
+
+    pub fn state_snapshot(&self) -> EngineStateSnapshot {
+        let recv = self.receive_dir.read().unwrap().clone();
+        let free = available_disk_space(&recv).unwrap_or(0);
+        let peers = self.store.list_paired_peers().unwrap_or_default();
+        let trusted_peers = peers
+            .into_iter()
+            .filter(|p| p.trusted)
+            .map(|p| TrustedPeerView {
+                fingerprint_short: p.peer_fingerprint.chars().take(12).collect(),
+                fingerprint: p.peer_fingerprint,
+                nickname: p.display_name,
+                trusted: p.trusted,
+                auto_accept: p.auto_accept,
+                default_save_dir: p.default_save_dir,
+            })
+            .collect();
+
+        let mut transfers: Vec<LiveTransferView> = self
+            .outbound_transfers
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+
+        for rec in self.store.list_transfers().unwrap_or_default() {
+            transfers.push(LiveTransferView {
+                transfer_id: rec.transfer_id,
+                direction: "receive".into(),
+                title: rec.manifest.relative_path,
+                committed_bytes: rec.committed_bytes,
+                total_bytes: rec.manifest.size_bytes,
+                bytes_per_sec: 0.0,
+                compression_saved_bytes: 0,
+                status: rec.status.as_str().to_string(),
+                final_path: rec.final_path,
+                last_error: rec.last_error,
+            });
+        }
+
+        EngineStateSnapshot {
+            nickname: self.nickname.read().unwrap().clone(),
+            visibility: self.discovery.visibility(),
+            listen_port: self.listen_port(),
+            receive_dir: recv.to_string_lossy().to_string(),
+            free_space_bytes: free,
+            nearby_devices: self.discovery.list_devices(),
+            trusted_peers,
+            pending_pairings: self.server.pairing.list_pending(),
+            pending_incoming_transfers: self.pending_incoming.lock().unwrap().clone(),
+            active_outbound_pin: self.active_outbound_pin.lock().unwrap().clone(),
+            transfers,
+        }
+    }
+
+    pub async fn shutdown(self) {
+        self.discovery.shutdown().await;
+        self.server.shutdown().await;
+    }
+}
+
+pub fn format_transfer_status(s: TransferStatus) -> &'static str {
+    s.as_str()
+}

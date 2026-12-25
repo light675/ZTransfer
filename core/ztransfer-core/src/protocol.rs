@@ -329,3 +329,35 @@ pub struct CompletePullResponse {
     pub transfer_id: String,
     pub status: TransferStatus,
 }
+
+/// Propose a multi-file / folder batch transfer (preserving directory trees & empty dirs).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProposeBatchRequest {
+    pub protocol_version: u8,
+    pub batch_id: String,
+    pub top_level_folder: Option<String>,
+    pub empty_dirs: Vec<String>,
+    pub total_files: u64,
+    pub total_bytes: u64,
+    pub total_bundles: u64,
+    #[serde(default)]
+    pub conflict_policy: ConflictPolicy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProposeBatchResponse {
+    pub accepted: bool,
+    pub batch_id: String,
+    pub resolved_root_folder: Option<String>,
+    pub committed_bundles: Vec<u64>,
+    pub empty_dirs_created: usize,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BundleAckResponse {
+    pub batch_id: String,
+    pub bundle_index: u64,
+    pub files_committed: usize,
+    pub already_committed: bool,
+}

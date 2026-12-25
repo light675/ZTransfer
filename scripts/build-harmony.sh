@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Copyright 2026 ZTransfer Contributors
 # SPDX-License-Identifier: Apache-2.0
-# Headless HarmonyOS debug HAP build entry script (per ZTransfer-服务器自主开发指南.md §4).
+# Headless HarmonyOS debug HAP build entry script (Route B: builds Rust N-API .so for
+# arm64-v8a & x86_64 + packages unsigned debug HAP via ohpm & hvigorw).
 
 set -euo pipefail
 
@@ -41,6 +42,9 @@ if [ "${#MISSING[@]}" -gt 0 ]; then
   exit 2
 fi
 
+# Step 1: Build Rust N-API native core (.so) for arm64-v8a & x86_64
+"$REPO_ROOT/scripts/build-harmony-rust-napi.sh"
+
 cd "$HARMONY_DIR"
 test -f build-profile.json5
 test -f oh-package.json5
@@ -55,6 +59,8 @@ echo "ohpm       : $(ohpm --version)"
 echo "hvigorw    : $(hvigorw --version)"
 
 ohpm install
+(cd "$HARMONY_DIR/entry" && ohpm install)
+
 marker="$(mktemp)"
 trap 'rm -f "$marker"' EXIT
 

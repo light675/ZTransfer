@@ -200,6 +200,9 @@ async fn run(cli: Cli) -> ztransfer_core::error::Result<()> {
                 session_id,
                 session_secret: secret,
                 paired_at: now_unix_secs(),
+                trusted: true,
+                auto_accept: false,
+                default_save_dir: None,
             })?;
             println!(
                 "{}",

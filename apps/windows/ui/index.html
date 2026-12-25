@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ZTransfer · Windows</title>
+  <title>ZTransfer</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -11,73 +11,95 @@
     <div class="brand">
       <span class="badge">Z</span>
       <div>
-        <h1>ZTransfer</h1>
-        <p class="subtitle">本地加密断点续传 · Windows ↔ 原生鸿蒙</p>
+        <div class="name-row">
+          <input id="nickname-input" class="nick-input" type="text" value="我的 Windows 电脑" title="点击修改设备昵称" />
+        </div>
+        <p class="subtitle" id="recv-summary">接收目录：加载中...</p>
       </div>
     </div>
-    <div class="status-pill" id="listener-pill">未监听</div>
+
+    <div class="controls">
+      <div class="segmented" role="group" aria-label="可见性模式">
+        <button class="seg-btn active" data-vis="everyone">所有人可见</button>
+        <button class="seg-btn" data-vis="trusted_only">仅信任设备</button>
+        <button class="seg-btn" data-vis="invisible">不可见</button>
+      </div>
+      <button id="btn-choose-recv" class="ghost">更改保存目录</button>
+      <button id="btn-trusted-modal" class="ghost">已信任设备 (<span id="trusted-count">0</span>)</button>
+    </div>
   </header>
 
-  <main class="grid">
-    <section class="card">
-      <h2>1. 本机身份与配对</h2>
-      <div class="kv"><span>设备指纹 (SHA-256)</span><code id="fingerprint">加载中...</code></div>
-      <div class="kv"><span>监听地址</span><code id="listen-addr">未启动</code></div>
-      <div class="row">
-        <input id="bind-input" type="text" value="192.168.137.1:47443" placeholder="选定本地网卡 IP:端口" />
-        <button id="btn-start-listener" class="primary">启动 mTLS 监听</button>
-      </div>
-      <div class="row">
-        <button id="btn-gen-qr">生成一次性配对码</button>
-        <button id="btn-plan-net">规划本地直连网络</button>
-      </div>
-      <pre id="qr-output" class="mono-box hidden"></pre>
-      <div class="subform">
-        <h3>确认对端设备指纹</h3>
-        <input id="peer-fp" type="text" placeholder="鸿蒙设备 64 位 SHA-256 指纹" />
-        <div class="row">
-          <input id="peer-session" type="text" placeholder="Session ID" />
-          <input id="peer-nonce" type="text" placeholder="Pairing Nonce" />
+  <!-- Active 6-digit PIN banner (Initiator) -->
+  <section id="outbound-pin-banner" class="banner pin-banner hidden">
+    <div>
+      <div class="banner-title">请在 <strong id="pin-target-name">对端设备</strong> 输入以下 6 位配对码</div>
+      <div class="banner-sub" id="pin-status-text">2 分钟内有效 · 输错 5 次自动作废</div>
+    </div>
+    <div class="big-pin" id="big-pin-value">000 000</div>
+  </section>
+
+  <!-- Incoming 6-digit PIN confirmation prompt (Receiver) -->
+  <section id="incoming-pin-container" class="stack"></section>
+
+  <!-- Incoming file/folder confirmation prompt (Receiver) -->
+  <section id="incoming-transfer-container" class="stack"></section>
+
+  <main class="layout">
+    <section class="panel send-panel">
+      <div id="dropzone" class="dropzone">
+        <div class="drop-icon">⬇</div>
+        <h2>拖入文件或文件夹即可发送</h2>
+        <p class="hint">自动保留目录结构与空文件夹 · 智能 Zstd 压缩不拖慢总耗时 · 断点续传</p>
+        <div class="btn-row">
+          <button id="btn-pick-files" class="primary">选择文件</button>
+          <button id="btn-pick-folder">选择文件夹</button>
         </div>
-        <button id="btn-pair">绑定已核验设备</button>
+      </div>
+
+      <div id="staged-box" class="staged hidden">
+        <div class="panel-head">
+          <strong>待发送列表 (<span id="staged-count">0</span>)</strong>
+          <button id="btn-clear-staged" class="text-btn">清空</button>
+        </div>
+        <ul id="staged-list" class="staged-list"></ul>
+        <label class="trust-check">
+          <input type="checkbox" id="chk-trust-outbound" checked />
+          首次配对后长期信任目标设备（下次免输 6 位码）
+        </label>
       </div>
     </section>
 
-    <section class="card">
-      <h2>2. 接收目录与收件确认</h2>
-      <div class="kv"><span>可用空间</span><strong id="free-space">-</strong></div>
-      <div class="row">
-        <input id="recv-dir-input" type="text" placeholder="接收目录路径" />
-        <button id="btn-save-dir">更新目录</button>
+    <section class="panel right-panel">
+      <div class="panel-head">
+        <h2>附近设备（局域网自动发现）</h2>
+        <span class="hint">点击设备即可发送</span>
       </div>
-      <div class="notice">
-        同名或大小写冲突文件默认重命名，绝不静默覆盖；不合法路径与越界数据块会被直接拒绝。
+      <div id="devices-list" class="device-grid">
+        <div class="empty-state">正在局域网搜索附近运行 ZTransfer 的设备...</div>
       </div>
-      <h3>待确认的收件请求</h3>
-      <div id="pending-list" class="list-empty">暂无待确认请求</div>
-    </section>
 
-    <section class="card">
-      <h2>3. 发送到鸿蒙（电脑提供拉取）</h2>
-      <p class="hint">手机主动连接本机 mTLS 服务并拉取分块，支持断线重连与源变更保护。</p>
-      <input id="offer-peer-fp" type="text" placeholder="已配对鸿蒙设备指纹" />
-      <input id="offer-src-path" type="text" placeholder="本地源文件路径（如 D:\Videos\demo.mp4）" />
-      <input id="offer-rel-path" type="text" placeholder="相对文件名（如 demo.mp4）" />
-      <button id="btn-offer" class="primary">发布待拉取文件</button>
-      <div id="offer-result" class="hint"></div>
-    </section>
-
-    <section class="card">
-      <h2>4. 任务列表与断点续传状态</h2>
-      <div class="row">
-        <button id="btn-refresh">刷新任务</button>
-        <button id="btn-close-ap">释放临时 Wi-Fi Direct 网络</button>
+      <div class="panel-head" style="margin-top: 16px;">
+        <h2>传输任务</h2>
       </div>
-      <div id="transfers-list" class="list-empty">暂无传输任务</div>
+      <div id="transfers-list" class="transfer-list">
+        <div class="empty-state">暂无传输任务</div>
+      </div>
     </section>
   </main>
 
-  <footer class="footer" id="log-line">准备就绪 · 协议版本 ztransfer/1 · 仅本地加密直连</footer>
+  <!-- Trusted Devices Management Modal -->
+  <div id="trusted-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="panel-head">
+        <h2>已信任设备管理</h2>
+        <button id="btn-close-modal" class="text-btn">关闭</button>
+      </div>
+      <p class="hint">已信任设备无需再次输入 6 位配对码。可单独开启「自动保存」，仍会自动重命名防覆盖。</p>
+      <div id="trusted-list" class="trusted-list"></div>
+    </div>
+  </div>
+
+  <footer class="footer" id="toast-bar">就绪 · 局域网端到端 mTLS 1.3 加密直传</footer>
   <script src="app.js"></script>
 </body>
 </html>

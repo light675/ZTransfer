@@ -1,0 +1,397 @@
+// Copyright 2026 ZTransfer Contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//! OpenHarmony N-API bridge (`libztransfer_napi.so`) exposing `ZTransferEngine` to ArkTS.
+//! Compiles to both `arm64-v8a` (physical HarmonyOS phones) and `x86_64` (Windows DevEco
+//! Local Emulator) with zero third-party macro dependencies, using the official
+//! OpenHarmony `libace_napi.z.so` C ABI directly.
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use ztransfer_core::discovery::{VisibilityMode, DEFAULT_DISCOVERY_PORT};
+use ztransfer_core::engine::ZTransferEngine;
+
+static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+static ENGINE: OnceLock<Mutex<Option<ZTransferEngine>>> = OnceLock::new();
+
+fn runtime() -> &'static tokio::runtime::Runtime {
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("failed to initialize ZTransfer Tokio runtime")
+    })
+}
+
+fn engine_slot() -> &'static Mutex<Option<ZTransferEngine>> {
+    ENGINE.get_or_init(|| Mutex::new(None))
+}
+
+#[derive(Deserialize)]
+struct InitArgs {
+    data_dir: String,
+    receive_dir: String,
+    nickname: String,
+    #[serde(default = "default_disc_port")]
+    discovery_port: u16,
+}
+
+fn default_disc_port() -> u16 {
+    DEFAULT_DISCOVERY_PORT
+}
+
+#[derive(Deserialize)]
+struct SubmitPinArgs {
+    session_id: String,
+    pin: String,
+    trust_long_term: bool,
+}
+
+#[derive(Deserialize)]
+struct SendPathsArgs {
+    host: String,
+    port: u16,
+    target_nickname: String,
+    trusted_fp: Option<String>,
+    paths: Vec<String>,
+    trust_long_term: bool,
+}
+
+#[derive(Deserialize)]
+struct AutoAcceptArgs {
+    fingerprint: String,
+    auto_accept: bool,
+    default_save_dir: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DecideTransferArgs {
+    request_id: String,
+    accept: bool,
+}
+
+/// Platform-independent JSON command dispatcher (callable from N-API on OHOS and unit-tested on Linux).
+pub fn invoke_json(cmd: &str, payload_json: &str) -> String {
+    match dispatch(cmd, payload_json) {
+        Ok(val) => json!({ "ok": true, "data": val }).to_string(),
+        Err(msg) => json!({ "ok": false, "error": msg }).to_string(),
+    }
+}
+
+fn dispatch(cmd: &str, payload_json: &str) -> Result<Value, String> {
+    match cmd {
+        "init_node" => {
+            let args: InitArgs =
+                serde_json::from_str(payload_json).map_err(|e| format!("bad init args: {e}"))?;
+            let mut guard = engine_slot().lock().unwrap();
+            if guard.is_none() {
+                let eng = runtime()
+                    .block_on(ZTransferEngine::start(
+                        PathBuf::from(args.data_dir),
+                        PathBuf::from(args.receive_dir),
+                        args.nickname,
+                        args.discovery_port,
+                    ))
+                    .map_err(|e| e.to_string())?;
+                *guard = Some(eng);
+            }
+            let eng = guard.as_ref().unwrap();
+            serde_json::to_value(eng.state_snapshot()).map_err(|e| e.to_string())
+        }
+        "get_state" => {
+            let guard = engine_slot().lock().unwrap();
+            let eng = guard
+                .as_ref()
+                .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
+            serde_json::to_value(eng.state_snapshot()).map_err(|e| e.to_string())
+        }
+        "set_visibility" => {
+            let mode_str = payload_json.trim().trim_matches('"');
+            let mode = VisibilityMode::parse(mode_str)
+                .ok_or_else(|| format!("unknown visibility mode: {mode_str}"))?;
+            let guard = engine_slot().lock().unwrap();
+            let eng = guard
+                .as_ref()
+                .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
+            eng.set_visibility(mode);
+            Ok(json!({ "visibility": mode.as_str() }))
+        }
+        "set_nickname" => {
+            let name = payload_json.trim().trim_matches('"').to_string();
+            let guard = engine_slot().lock().unwrap();
+            let eng = guard
+                .as_ref()
+                .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
+            eng.set_nickname(name.clone());
+            Ok(json!({ "nickname": name }))
+        }
+        "submit_pairing_pin" => {
+            let args: SubmitPinArgs =
+                serde_json::from_str(payload_json).map_err(|e| format!("bad pin args: {e}"))?;
+            let guard = engine_slot().lock().unwrap();
+            let eng = guard
+                .as_ref()
+                .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
+            eng.submit_pairing_pin(&args.session_id, &args.pin, args.trust_long_term)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "submitted": true }))
+        }
+        "reject_pairing" => {
+            let sid = payload_json.trim().trim_matches('"');
+            let guard = engine_slot().lock().unwrap();
+            let eng = guard
+                .as_ref()
+                .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
+            eng.reject_pairing(sid);
+            Ok(json!({ "rejected": true }))
+        }
+        "decide_incoming_transfer" => {
+            let args: DecideTransferArgs =
+                serde_json::from_str(payload_json).map_err(|e| format!("bad decide args: {e}"))?;
+            let guard = engine_slot().lock().unwrap();
+            let eng = guard
+                .as_ref()
+                .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
+            eng.decide_incoming_transfer(&args.request_id, args.accept);
+            Ok(json!({ "decided": true }))
+        }
+        "set_peer_auto_accept" => {
+            let args: AutoAcceptArgs = serde_json::from_str(payload_json)
+                .map_err(|e| format!("bad auto_accept args: {e}"))?;
+            let guard = engine_slot().lock().unwrap();
+            let eng = guard
+                .as_ref()
+                .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
+            eng.set_peer_auto_accept(
+                &args.fingerprint,
+                args.auto_accept,
+                args.default_save_dir.as_deref(),
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(json!({ "updated": true }))
+        }
+        "revoke_peer" => {
+            let fp = payload_json.trim().trim_matches('"');
+            let guard = engine_slot().lock().unwrap();
+            let eng = guard
+                .as_ref()
+                .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
+            let removed = eng.revoke_peer(fp).map_err(|e| e.to_string())?;
+            Ok(json!({ "removed": removed }))
+        }
+        "start_send_paths" => {
+            let args: SendPathsArgs =
+                serde_json::from_str(payload_json).map_err(|e| format!("bad send args: {e}"))?;
+            let guard = engine_slot().lock().unwrap();
+            let eng = guard
+                .as_ref()
+                .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
+            let _rt = runtime().enter();
+            let paths: Vec<PathBuf> = args.paths.into_iter().map(PathBuf::from).collect();
+            let batch_id = eng
+                .start_send_paths(
+                    args.host,
+                    args.port,
+                    args.target_nickname,
+                    args.trusted_fp,
+                    paths,
+                    args.trust_long_term,
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "batch_id": batch_id }))
+        }
+        "cancel_transfer" => {
+            let tid = payload_json.trim().trim_matches('"');
+            let guard = engine_slot().lock().unwrap();
+            let eng = guard
+                .as_ref()
+                .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
+            eng.cancel_transfer(tid);
+            Ok(json!({ "cancelled": true }))
+        }
+        other => Err(format!("unknown native command: {other}")),
+    }
+}
+
+#[cfg(target_env = "ohos")]
+mod ohos_napi_binding {
+    use super::invoke_json;
+    use std::ffi::{c_char, c_int, c_uint, c_void};
+    use std::ptr;
+
+    #[repr(transparent)]
+    #[derive(Clone, Copy)]
+    pub struct NapiEnv(*mut c_void);
+
+    #[repr(transparent)]
+    #[derive(Clone, Copy)]
+    pub struct NapiValue(*mut c_void);
+
+    #[repr(transparent)]
+    #[derive(Clone, Copy)]
+    pub struct NapiCallbackInfo(*mut c_void);
+
+    type NapiCallback = extern "C" fn(NapiEnv, NapiCallbackInfo) -> NapiValue;
+
+    #[repr(C)]
+    struct NapiModule {
+        nm_version: c_int,
+        nm_flags: c_uint,
+        nm_filename: *const c_char,
+        nm_register_func: Option<extern "C" fn(NapiEnv, NapiValue) -> NapiValue>,
+        nm_modname: *const c_char,
+        nm_priv: *mut c_void,
+        reserved: [*mut c_void; 4],
+    }
+
+    // SAFETY: NapiModule holds only static pointers registered once with OHOS N-API loader.
+    unsafe impl Sync for NapiModule {}
+
+    #[repr(C)]
+    struct NapiPropertyDescriptor {
+        utf8name: *const c_char,
+        name: NapiValue,
+        method: Option<NapiCallback>,
+        getter: Option<NapiCallback>,
+        setter: Option<NapiCallback>,
+        value: NapiValue,
+        attributes: c_uint,
+        data: *mut c_void,
+    }
+
+    #[link(name = "ace_napi.z")]
+    extern "C" {
+        fn napi_module_register(module: *mut NapiModule);
+        fn napi_define_properties(
+            env: NapiEnv,
+            object: NapiValue,
+            property_count: usize,
+            properties: *const NapiPropertyDescriptor,
+        ) -> c_int;
+        fn napi_get_cb_info(
+            env: NapiEnv,
+            cbinfo: NapiCallbackInfo,
+            argc: *mut usize,
+            argv: *mut NapiValue,
+            this_arg: *mut NapiValue,
+            data: *mut *mut c_void,
+        ) -> c_int;
+        fn napi_get_value_string_utf8(
+            env: NapiEnv,
+            value: NapiValue,
+            buf: *mut c_char,
+            bufsize: usize,
+            result: *mut usize,
+        ) -> c_int;
+        fn napi_create_string_utf8(
+            env: NapiEnv,
+            str_ptr: *const c_char,
+            length: usize,
+            result: *mut NapiValue,
+        ) -> c_int;
+    }
+
+    unsafe fn read_js_string(env: NapiEnv, val: NapiValue) -> String {
+        let mut len: usize = 0;
+        let rc = napi_get_value_string_utf8(env, val, ptr::null_mut(), 0, &mut len);
+        if rc != 0 || len == 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u8; len + 1];
+        let mut copied: usize = 0;
+        let _ = napi_get_value_string_utf8(
+            env,
+            val,
+            buf.as_mut_ptr().cast::<c_char>(),
+            buf.len(),
+            &mut copied,
+        );
+        String::from_utf8_lossy(&buf[..copied]).into_owned()
+    }
+
+    unsafe fn make_js_string(env: NapiEnv, s: &str) -> NapiValue {
+        let mut out = NapiValue(ptr::null_mut());
+        let _ = napi_create_string_utf8(env, s.as_ptr().cast::<c_char>(), s.len(), &mut out);
+        out
+    }
+
+    extern "C" fn js_invoke(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+        unsafe {
+            let mut argc: usize = 2;
+            let mut argv = [NapiValue(ptr::null_mut()), NapiValue(ptr::null_mut())];
+            let _ = napi_get_cb_info(
+                env,
+                info,
+                &mut argc,
+                argv.as_mut_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            let cmd = if argc >= 1 {
+                read_js_string(env, argv[0])
+            } else {
+                String::new()
+            };
+            let payload = if argc >= 2 {
+                read_js_string(env, argv[1])
+            } else {
+                "{}".to_string()
+            };
+            let resp = invoke_json(&cmd, &payload);
+            make_js_string(env, &resp)
+        }
+    }
+
+    extern "C" fn init_exports(env: NapiEnv, exports: NapiValue) -> NapiValue {
+        let props = [NapiPropertyDescriptor {
+            utf8name: c"invoke".as_ptr(),
+            name: NapiValue(ptr::null_mut()),
+            method: Some(js_invoke),
+            getter: None,
+            setter: None,
+            value: NapiValue(ptr::null_mut()),
+            attributes: 0,
+            data: ptr::null_mut(),
+        }];
+        unsafe {
+            let _ = napi_define_properties(env, exports, props.len(), props.as_ptr());
+        }
+        exports
+    }
+
+    static mut ZTRANSFER_NAPI_MODULE: NapiModule = NapiModule {
+        nm_version: 1,
+        nm_flags: 0,
+        nm_filename: ptr::null(),
+        nm_register_func: Some(init_exports),
+        nm_modname: c"ztransfer_napi".as_ptr(),
+        nm_priv: ptr::null_mut(),
+        reserved: [ptr::null_mut(); 4],
+    };
+
+    #[used]
+    #[link_section = ".init_array"]
+    static REGISTER_CONSTRUCTOR: extern "C" fn() = register_ztransfer_napi;
+
+    extern "C" fn register_ztransfer_napi() {
+        unsafe {
+            napi_module_register(ptr::addr_of_mut!(ZTRANSFER_NAPI_MODULE));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::invoke_json;
+
+    #[test]
+    fn test_unknown_command_returns_structured_json_error() {
+        let out = invoke_json("nonexistent_cmd", "{}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["ok"], false);
+        assert!(v["error"].as_str().unwrap().contains("unknown"));
+    }
+}

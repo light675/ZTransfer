@@ -2,9 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 const invoke = window.__TAURI__?.core?.invoke;
+const listen = window.__TAURI__?.event?.listen;
+const dialogOpen = window.__TAURI__?.dialog?.open;
+
+let stagedPaths = [];
+let latestState = null;
 
 function fmtBytes(n) {
-  if (!Number.isFinite(n)) return '-';
+  if (!Number.isFinite(n) || n < 0) return '-';
   const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
   let idx = 0;
   let val = n;
@@ -15,175 +20,331 @@ function fmtBytes(n) {
   return `${val.toFixed(idx === 0 ? 0 : 2)} ${units[idx]}`;
 }
 
-function setLog(msg) {
-  document.getElementById('log-line').textContent = msg;
+function toast(msg) {
+  document.getElementById('toast-bar').textContent = msg;
 }
 
-async function refreshIdentity() {
-  if (!invoke) {
-    setLog('浏览器预览模式（未连接 Tauri 运行时）');
+function addStagedPaths(paths) {
+  const set = new Set(stagedPaths);
+  for (const p of paths) {
+    if (p) set.add(p);
+  }
+  stagedPaths = Array.from(set);
+  renderStaged();
+}
+
+function renderStaged() {
+  const box = document.getElementById('staged-box');
+  const list = document.getElementById('staged-list');
+  document.getElementById('staged-count').textContent = String(stagedPaths.length);
+  if (!stagedPaths.length) {
+    box.classList.add('hidden');
+    list.innerHTML = '';
     return;
   }
-  const info = await invoke('get_identity_info');
-  document.getElementById('fingerprint').textContent = info.fingerprint;
-  document.getElementById('recv-dir-input').value = info.receive_dir;
-  document.getElementById('free-space').textContent = fmtBytes(info.free_space_bytes);
-  const pill = document.getElementById('listener-pill');
-  if (info.listening_addr) {
-    document.getElementById('listen-addr').textContent = info.listening_addr;
-    pill.textContent = `mTLS 监听中 · ${info.listening_addr}`;
-    pill.classList.add('active');
+  box.classList.remove('hidden');
+  list.innerHTML = '';
+  for (const p of stagedPaths) {
+    const li = document.createElement('li');
+    const parts = p.split(/[\\/]/);
+    li.textContent = `• ${parts[parts.length - 1] || p}`;
+    li.title = p;
+    list.appendChild(li);
   }
 }
 
-async function refreshPendingAndTransfers() {
-  if (!invoke) return;
-  const pending = await invoke('list_pending_requests');
-  const pendingEl = document.getElementById('pending-list');
-  if (!pending.length) {
-    pendingEl.className = 'list-empty';
-    pendingEl.textContent = '暂无待确认请求';
+async function sendToDevice(dev) {
+  if (!stagedPaths.length) {
+    toast('请先拖入或选择要发送的文件 / 文件夹');
+    return;
+  }
+  try {
+    const trustLongTerm = document.getElementById('chk-trust-outbound').checked;
+    await invoke('send_paths_to_device', {
+      host: dev.host,
+      port: dev.port,
+      targetNickname: dev.nickname,
+      trustedFp: dev.trusted_fingerprint || null,
+      paths: stagedPaths,
+      trustLongTerm,
+    });
+    toast(dev.trusted ? `已向已信任设备「${dev.nickname}」发起加密传输` : `已向「${dev.nickname}」发起连接，请在对方输入 6 位配对码`);
+    stagedPaths = [];
+    renderStaged();
+    refreshState();
+  } catch (err) {
+    toast(`发起发送失败：${err}`);
+  }
+}
+
+function renderState(st) {
+  latestState = st;
+  const nickEl = document.getElementById('nickname-input');
+  if (document.activeElement !== nickEl) {
+    nickEl.value = st.nickname;
+  }
+  document.getElementById('recv-summary').textContent =
+    `保存到：${st.receive_dir} · 可用空间 ${fmtBytes(st.free_space_bytes)}`;
+  document.getElementById('trusted-count').textContent = String(st.trusted_peers.length);
+
+  document.querySelectorAll('.seg-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.vis === st.visibility);
+  });
+
+  // 1) Active outbound 6-digit PIN display
+  const pinBanner = document.getElementById('outbound-pin-banner');
+  if (st.active_outbound_pin) {
+    pinBanner.classList.remove('hidden');
+    document.getElementById('pin-target-name').textContent = st.active_outbound_pin.target_nickname;
+    document.getElementById('big-pin-value').textContent = st.active_outbound_pin.pin_display;
+    document.getElementById('pin-status-text').textContent = st.active_outbound_pin.status;
   } else {
-    pendingEl.className = '';
-    pendingEl.innerHTML = '';
-    for (const req of pending) {
-      const card = document.createElement('div');
-      card.className = 'item-card';
-      card.innerHTML = `
-        <div><strong>${req.relative_path}</strong> (${fmtBytes(req.size_bytes)})</div>
-        <div class="hint">来源指纹：${req.peer_fingerprint.slice(0, 16)}...</div>
-        <div class="row">
-          <button class="primary" data-accept="1">确认接收</button>
-          <button class="danger" data-accept="0">拒绝</button>
-        </div>`;
-      card.querySelector('[data-accept="1"]').onclick = async () => {
-        await invoke('decide_incoming_request', { requestId: req.request_id, accept: true });
-        setLog(`已同意接收 ${req.relative_path}`);
-        refreshPendingAndTransfers();
-      };
-      card.querySelector('[data-accept="0"]').onclick = async () => {
-        await invoke('decide_incoming_request', { requestId: req.request_id, accept: false });
-        setLog(`已拒绝接收 ${req.relative_path}`);
-        refreshPendingAndTransfers();
-      };
-      pendingEl.appendChild(card);
+    pinBanner.classList.add('hidden');
+  }
+
+  // 2) Incoming 6-digit PIN entry prompts (preserve input value while polling)
+  const pinWrap = document.getElementById('incoming-pin-container');
+  const existingInputs = new Map();
+  pinWrap.querySelectorAll('[data-sid]').forEach((el) => {
+    const inp = el.querySelector('.pin-entry');
+    const chk = el.querySelector('.pin-trust-chk');
+    existingInputs.set(el.dataset.sid, {
+      pin: inp ? inp.value : '',
+      trust: chk ? chk.checked : true,
+    });
+  });
+  pinWrap.innerHTML = '';
+  for (const p of st.pending_pairings) {
+    const saved = existingInputs.get(p.session_id) || { pin: '', trust: true };
+    const card = document.createElement('div');
+    card.className = 'prompt-card';
+    card.dataset.sid = p.session_id;
+    card.innerHTML = `
+      <div>
+        <div><strong>${p.initiator_nickname}</strong> 请求连接并发送：${p.preview.summary || '文件'}（${fmtBytes(p.preview.total_bytes)}）</div>
+        <div class="hint">请输入发起端显示的 6 位配对码（剩余尝试 ${p.attempts_remaining} 次）</div>
+        <label class="trust-check" style="margin-top:6px;">
+          <input type="checkbox" class="pin-trust-chk" ${saved.trust ? 'checked' : ''} />
+          长期信任此设备（下次免输配对码）
+        </label>
+      </div>
+      <div class="btn-row" style="align-items:center;">
+        <input class="pin-entry" type="text" maxlength="7" placeholder="6位数字" value="${saved.pin}" />
+        <button class="primary btn-ok">确认连接</button>
+        <button class="danger btn-no">拒绝</button>
+      </div>`;
+    card.querySelector('.btn-ok').onclick = async () => {
+      const pinVal = card.querySelector('.pin-entry').value.trim();
+      const trustVal = card.querySelector('.pin-trust-chk').checked;
+      try {
+        await invoke('submit_pairing_pin', {
+          sessionId: p.session_id,
+          pin: pinVal,
+          trustLongTerm: trustVal,
+        });
+        toast('已提交 6 位配对码，正在完成加密验证...');
+        refreshState();
+      } catch (err) {
+        toast(`配对码校验失败：${err}`);
+      }
+    };
+    card.querySelector('.btn-no').onclick = async () => {
+      await invoke('reject_pairing', { sessionId: p.session_id });
+      toast('已拒绝配对请求');
+      refreshState();
+    };
+    pinWrap.appendChild(card);
+  }
+
+  // 3) Incoming transfer confirmation cards
+  const incWrap = document.getElementById('incoming-transfer-container');
+  incWrap.innerHTML = '';
+  for (const req of st.pending_incoming_transfers) {
+    const card = document.createElement('div');
+    card.className = 'prompt-card';
+    card.innerHTML = `
+      <div>
+        <div><strong>${req.peer_nickname}</strong> 准备发送：<strong>${req.relative_path}</strong>（${fmtBytes(req.size_bytes)}）</div>
+        <div class="hint">将保存至：${st.receive_dir}（同名文件自动重命名，不覆盖）</div>
+      </div>
+      <div class="btn-row">
+        <button class="primary btn-acc">接收</button>
+        <button class="danger btn-dec">拒绝</button>
+      </div>`;
+    card.querySelector('.btn-acc').onclick = async () => {
+      await invoke('decide_incoming_transfer', { requestId: req.request_id, accept: true });
+      toast(`已确认接收 ${req.relative_path}`);
+      refreshState();
+    };
+    card.querySelector('.btn-dec').onclick = async () => {
+      await invoke('decide_incoming_transfer', { requestId: req.request_id, accept: false });
+      toast(`已拒绝接收 ${req.relative_path}`);
+      refreshState();
+    };
+    incWrap.appendChild(card);
+  }
+
+  // 4) Nearby devices grid
+  const devEl = document.getElementById('devices-list');
+  if (!st.nearby_devices.length) {
+    devEl.innerHTML = '<div class="empty-state">暂未发现附近设备（确认两台设备在同一局域网且未设为“不可见”）</div>';
+  } else {
+    devEl.innerHTML = '';
+    for (const dev of st.nearby_devices) {
+      const btn = document.createElement('button');
+      btn.className = 'device-card';
+      btn.innerHTML = `
+        <strong>${dev.nickname}</strong>
+        <span class="${dev.trusted ? 'tag-trusted' : 'tag-new'}">${dev.trusted ? '已长期信任 · 免输码' : '需 6 位配对码'}</span>`;
+      btn.onclick = () => sendToDevice(dev);
+      devEl.appendChild(btn);
     }
   }
 
-  const transfers = await invoke('list_transfers');
-  const listEl = document.getElementById('transfers-list');
-  if (!transfers.length) {
-    listEl.className = 'list-empty';
-    listEl.textContent = '暂无传输任务';
+  // 5) Transfers list
+  const txEl = document.getElementById('transfers-list');
+  if (!st.transfers.length) {
+    txEl.innerHTML = '<div class="empty-state">暂无传输任务</div>';
   } else {
-    listEl.className = '';
-    listEl.innerHTML = '';
-    for (const tx of transfers) {
-      const pct = tx.size_bytes > 0 ? Math.min(100, (tx.committed_bytes / tx.size_bytes) * 100) : 100;
+    txEl.innerHTML = '';
+    for (const tx of st.transfers) {
+      const pct = tx.total_bytes > 0 ? Math.min(100, (tx.committed_bytes / tx.total_bytes) * 100) : (tx.status === 'completed' ? 100 : 0);
+      const speedText = tx.bytes_per_sec > 0 ? ` · ${(tx.bytes_per_sec / (1024 * 1024)).toFixed(1)} MB/s` : '';
+      const savedText = tx.compression_saved_bytes > 1024 ? ` · 智能压缩节省 ${fmtBytes(tx.compression_saved_bytes)}` : '';
       const card = document.createElement('div');
-      card.className = 'item-card';
+      card.className = 'tx-card';
       card.innerHTML = `
-        <div class="kv"><strong>${tx.relative_path}</strong><span>${tx.status}</span></div>
+        <div class="panel-head">
+          <strong>${tx.direction === 'upload' ? '发' : '收'} · ${tx.title}</strong>
+          <span class="hint">${tx.status}${speedText}</span>
+        </div>
         <div class="progress-track"><div class="progress-fill" style="width:${pct.toFixed(1)}%"></div></div>
-        <div class="hint">${fmtBytes(tx.committed_bytes)} / ${fmtBytes(tx.size_bytes)} (${pct.toFixed(1)}%)</div>`;
-      listEl.appendChild(card);
+        <div class="panel-head">
+          <span class="hint">${fmtBytes(tx.committed_bytes)} / ${fmtBytes(tx.total_bytes)} (${pct.toFixed(1)}%)${savedText}</span>
+          ${tx.status === 'in_progress' || tx.status === 'awaiting_pin' ? '<button class="text-btn btn-cancel">取消</button>' : ''}
+        </div>
+        ${tx.last_error ? `<div class="hint" style="color:#ff7b72;">${tx.last_error}</div>` : ''}`;
+      const cancelBtn = card.querySelector('.btn-cancel');
+      if (cancelBtn) {
+        cancelBtn.onclick = () => invoke('cancel_transfer', { transferId: tx.transfer_id });
+      }
+      txEl.appendChild(card);
     }
+  }
+
+  renderTrustedModal(st.trusted_peers);
+}
+
+function renderTrustedModal(peers) {
+  const el = document.getElementById('trusted-list');
+  if (!peers.length) {
+    el.innerHTML = '<div class="empty-state">暂无长期信任设备</div>';
+    return;
+  }
+  el.innerHTML = '';
+  for (const p of peers) {
+    const row = document.createElement('div');
+    row.className = 'trusted-item';
+    row.innerHTML = `
+      <div>
+        <div><strong>${p.nickname}</strong></div>
+        <label class="trust-check" style="margin-top:4px;">
+          <input type="checkbox" class="auto-chk" ${p.auto_accept ? 'checked' : ''} />
+          免确认自动保存到默认目录
+        </label>
+      </div>
+      <button class="danger btn-revoke">取消信任</button>`;
+    row.querySelector('.auto-chk').onchange = async (e) => {
+      await invoke('set_peer_auto_accept', {
+        fingerprint: p.fingerprint,
+        autoAccept: e.target.checked,
+        defaultSaveDir: null,
+      });
+      toast(`已${e.target.checked ? '开启' : '关闭'}「${p.nickname}」自动接收`);
+      refreshState();
+    };
+    row.querySelector('.btn-revoke').onclick = async () => {
+      await invoke('revoke_peer', { fingerprint: p.fingerprint });
+      toast(`已取消信任「${p.nickname}」`);
+      refreshState();
+    };
+    el.appendChild(row);
   }
 }
 
-document.getElementById('btn-start-listener').onclick = async () => {
-  const bindAddr = document.getElementById('bind-input').value.trim();
+async function refreshState() {
+  if (!invoke) return;
   try {
-    const bound = await invoke('start_listener', { bindAddr });
-    setLog(`mTLS 监听已启动：${bound}`);
-    refreshIdentity();
-  } catch (err) {
-    setLog(`启动监听失败：${err}`);
+    const st = await invoke('get_state');
+    renderState(st);
+  } catch (_) {}
+}
+
+document.querySelectorAll('.seg-btn').forEach((btn) => {
+  btn.onclick = async () => {
+    if (!invoke) return;
+    await invoke('set_visibility', { mode: btn.dataset.vis });
+    toast(`可见性已切换为：${btn.textContent}`);
+    refreshState();
+  };
+});
+
+document.getElementById('nickname-input').onchange = async (e) => {
+  if (!invoke) return;
+  await invoke('set_nickname', { nickname: e.target.value.trim() });
+  toast('已更新本机昵称');
+};
+
+document.getElementById('btn-pick-files').onclick = async () => {
+  if (!dialogOpen) return;
+  const selected = await dialogOpen({ multiple: true, directory: false });
+  if (Array.isArray(selected)) addStagedPaths(selected);
+  else if (typeof selected === 'string') addStagedPaths([selected]);
+};
+
+document.getElementById('btn-pick-folder').onclick = async () => {
+  if (!dialogOpen) return;
+  const selected = await dialogOpen({ multiple: true, directory: true });
+  if (Array.isArray(selected)) addStagedPaths(selected);
+  else if (typeof selected === 'string') addStagedPaths([selected]);
+};
+
+document.getElementById('btn-choose-recv').onclick = async () => {
+  if (!dialogOpen || !invoke) return;
+  const dir = await dialogOpen({ multiple: false, directory: true });
+  if (typeof dir === 'string') {
+    await invoke('set_receive_dir', { path: dir });
+    toast(`已更新接收目录：${dir}`);
+    refreshState();
   }
 };
 
-document.getElementById('btn-gen-qr').onclick = async () => {
-  const [host, portStr] = document.getElementById('bind-input').value.trim().split(':');
-  try {
-    const out = await invoke('generate_pairing_qr', {
-      listenHost: host || '192.168.137.1',
-      listenPort: Number(portStr || 47443),
-      ttlSecs: 180,
-    });
-    const box = document.getElementById('qr-output');
-    box.classList.remove('hidden');
-    box.textContent = `Session: ${out.session_id}\nNonce: ${out.pairing_nonce}\nURI: ${out.qr_uri}`;
-    setLog('已生成一次性配对码（请勿泄露或写入日志）');
-  } catch (err) {
-    setLog(`生成配对码失败：${err}`);
-  }
+document.getElementById('btn-clear-staged').onclick = () => {
+  stagedPaths = [];
+  renderStaged();
 };
 
-document.getElementById('btn-plan-net').onclick = async () => {
-  try {
-    const decision = await invoke('plan_network_link', {
-      cap: {
-        lan_reachable: false,
-        wifi_direct_legacy_supported: true,
-        existing_mobile_hotspot_active: false,
-        user_confirmed_network_switch: false,
-      },
-    });
-    setLog(`网络策略：${decision.mode} · ${decision.guidance}`);
-  } catch (err) {
-    setLog(`网络策略规划失败：${err}`);
-  }
+document.getElementById('btn-trusted-modal').onclick = () => {
+  document.getElementById('trusted-modal').classList.remove('hidden');
+};
+document.getElementById('btn-close-modal').onclick = () => {
+  document.getElementById('trusted-modal').classList.add('hidden');
 };
 
-document.getElementById('btn-pair').onclick = async () => {
-  try {
-    await invoke('confirm_pair_peer', {
-      peerFingerprint: document.getElementById('peer-fp').value.trim(),
-      peerName: 'HarmonyOS Phone',
-      sessionId: document.getElementById('peer-session').value.trim(),
-      pairingNonce: document.getElementById('peer-nonce').value.trim(),
-    });
-    setLog('已绑定对端设备指纹');
-  } catch (err) {
-    setLog(`配对绑定失败：${err}`);
-  }
-};
+// Native Tauri v2 Drag & Drop support for files AND folders!
+const dz = document.getElementById('dropzone');
+if (listen) {
+  listen('tauri://drag-enter', () => dz.classList.add('drag-over'));
+  listen('tauri://drag-leave', () => dz.classList.remove('drag-over'));
+  listen('tauri://drag-drop', (event) => {
+    dz.classList.remove('drag-over');
+    const paths = event?.payload?.paths;
+    if (Array.isArray(paths) && paths.length) {
+      addStagedPaths(paths);
+      toast(`已拖入 ${paths.length} 个项目，点击右侧设备即可发送`);
+    }
+  });
+}
 
-document.getElementById('btn-save-dir').onclick = async () => {
-  try {
-    const free = await invoke('set_receive_dir', {
-      path: document.getElementById('recv-dir-input').value.trim(),
-    });
-    document.getElementById('free-space').textContent = fmtBytes(free);
-    setLog('已更新接收目录');
-  } catch (err) {
-    setLog(`更新目录失败：${err}`);
-  }
-};
-
-document.getElementById('btn-offer').onclick = async () => {
-  try {
-    const tid = await invoke('offer_file_for_pull', {
-      peerFingerprint: document.getElementById('offer-peer-fp').value.trim(),
-      sourcePath: document.getElementById('offer-src-path').value.trim(),
-      relativePath: document.getElementById('offer-rel-path').value.trim(),
-    });
-    document.getElementById('offer-result').textContent = `已发布拉取任务 ID：${tid}`;
-    setLog(`已发布拉取任务：${tid}`);
-  } catch (err) {
-    setLog(`发布失败：${err}`);
-  }
-};
-
-document.getElementById('btn-refresh').onclick = () => {
-  refreshIdentity();
-  refreshPendingAndTransfers();
-};
-
-document.getElementById('btn-close-ap').onclick = async () => {
-  const released = await invoke('close_temporary_network');
-  setLog(released ? '已释放本应用创建的临时 Wi-Fi Direct 网络' : '当前无本应用创建的临时网络');
-};
-
-refreshIdentity();
-setInterval(refreshPendingAndTransfers, 2000);
+refreshState();
+setInterval(refreshState, 1000);

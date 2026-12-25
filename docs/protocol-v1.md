@@ -146,3 +146,25 @@ All endpoints require mTLS with a paired peer fingerprint.
 | 409 | `TEMP_FILE_CORRUPTED` | Final full-file SHA-256 or size mismatch; recoverable state preserved |
 | 422 | `CHECKSUM_MISMATCH` | Incoming chunk SHA-256 mismatch; retry chunk |
 | 507 | `INSUFFICIENT_STORAGE` | Target storage below required capacity; preserve recoverable state |
+
+## 7. v0.2 Extensions (Zero-Config LAN Discovery, 6-Digit SPAKE2 Pairing & Adaptive Compression)
+
+### 7.1 Zero-Config LAN Discovery & Three-Tier Visibility (`ztransfer-core/src/discovery.rs`)
+- UDP multicast `239.255.77.84:47442` (+ local broadcast fallback).
+- **`everyone`**: broadcasts random ephemeral ID, user-editable nickname, local HTTPS port, and rotating trust tags.
+- **`trusted_only`**: broadcasts ONLY 15-minute rotating 12-byte anonymous HMAC tags (`HMAC-SHA256(session_secret, "ztransfer-lan-trust-tag-v2\0" || time_slot)[:12]`) — zero nickname, zero fingerprint, completely invisible to strangers.
+- **`invisible`**: emits zero beacons and ignores discovery probes (outbound sends still permitted).
+
+### 7.2 6-Digit PIN SPAKE2 Pairing Bound to TLS 1.3 Certificates (`ztransfer-core/src/pake.rs`)
+- Initiator displays a cryptographically random 6-digit PIN (`XXX XXX`, 120 s TTL, max 5 wrong attempts before permanent lockout) and sends `POST /api/v1/pair/start` over TLS 1.3.
+- Responder prompts the user to enter the 6-digit PIN and runs `SPAKE2<Ed25519Group>`, computing key-confirmation MACs bound to `(session_id, initiator_cert_fp, responder_cert_fp, msg_a, msg_b)`.
+- Initiator verifies `confirm_b` against the **exact TLS server certificate observed on the socket** (`POST /api/v1/pair/{id}/poll` -> `POST /api/v1/pair/{id}/finish`), defeating both offline dictionary attacks and active MITM certificate substitution.
+- Upon confirmation, either peer may mark the other as **Long-Term Trusted** (skipping 6-digit PIN on future transfers) and optionally enable per-device **Auto-Accept** (still enforcing path safety, disk space checks, and non-overwriting rename).
+
+### 7.3 Folder Trees, Empty Directories & Three-Tier Adaptive Zstd Compression (`ztransfer-core/src/compression.rs`)
+- `POST /api/v1/batches/propose`: negotiates top-level folder conflict rename (`Folder` -> `Folder (1)`), validates capacity, and recreates all `empty_dirs` verbatim.
+- `PUT /api/v1/batches/{batch_id}/bundles/{bundle_index}`: streams Tier-3 `SmallFileBundle` (`ZTFB\x01`) batches of continuous `< 1 MiB` files (up to 8 MiB raw / 500 files per bundle) with per-file SHA-256 verification and SQLite batch commit.
+- Chunk headers `X-ZTransfer-Compression: none | zstd` and `X-ZTransfer-Raw-Length`:
+  - Tier 1 fast-skips known pre-compressed extensions (`.mp4/.jpg/.zip/.zst/...`).
+  - Tier 2 probes chunk 0 with **Zstd level 1** and enables compression ONLY when `ratio <= 0.85` AND `compress_speed >= 2x observed_wifi_speed`, auto-downgrading to `none` if compression would ever increase total transfer time.
+  - `X-ZTransfer-Chunk-Sha256` ALWAYS hashes the uncompressed raw chunk bytes so crash-safe resume is compression-invariant.

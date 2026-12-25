@@ -394,6 +394,139 @@ impl ClientCertVerifier for PinnedClientCertVerifier {
     }
 }
 
+/// Custom client certificate verifier that STILL enforces TLS 1.3 cryptographic
+/// signature verification on every client certificate (proving key possession),
+/// while allowing the HTTP layer to restrict unpaired peers strictly to `/api/v1/pair/*`
+/// and enforce paired-peer authorization dynamically from `StateStore` without restarting
+/// the listener.
+#[derive(Debug)]
+struct DynamicClientCertVerifier {
+    provider: Arc<CryptoProvider>,
+}
+
+impl ClientCertVerifier for DynamicClientCertVerifier {
+    fn root_hint_subjects(&self) -> &[RustlsDn] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> std::result::Result<ClientCertVerified, TlsError> {
+        if end_entity.as_ref().is_empty() {
+            return Err(TlsError::InvalidCertificate(
+                rustls::CertificateError::BadEncoding,
+            ));
+        }
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        true
+    }
+}
+
+/// Server certificate verifier used EXCLUSIVELY during the initial 6-digit PIN SPAKE2
+/// pairing handshake before the peer's certificate fingerprint is known.
+/// It ALWAYS verifies the TLS 1.3 handshake signature (proving the server holds the
+/// private key for the presented cert) and records the exact SHA-256 fingerprint so the
+/// SPAKE2 confirmation MAC cryptographically binds it (defeating MITM cert substitution).
+#[derive(Debug)]
+struct PairingServerCertVerifier {
+    observed_fingerprint: Arc<std::sync::Mutex<Option<String>>>,
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for PairingServerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, TlsError> {
+        if end_entity.as_ref().is_empty() {
+            return Err(TlsError::InvalidCertificate(
+                rustls::CertificateError::BadEncoding,
+            ));
+        }
+        let fp = cert_fingerprint_sha256(end_entity.as_ref());
+        *self.observed_fingerprint.lock().expect("fp mutex poisoned") = Some(fp);
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
 /// Build a strict mTLS `rustls::ServerConfig` that only accepts paired client fingerprints.
 pub fn build_mtls_server_config(
     identity: &DeviceIdentity,
@@ -417,6 +550,48 @@ pub fn build_mtls_server_config(
         .with_single_cert(identity.cert_chain(), identity.private_key())
         .map_err(|e| CoreError::Crypto(format!("server TLS cert config error: {e}")))?;
     Ok(Arc::new(config))
+}
+
+/// Build a dynamic mTLS 1.3 `rustls::ServerConfig` that requires every client to present
+/// a cryptographically verified Ed25519 certificate; paired-peer authorization is enforced
+/// per-request against live `StateStore` so 6-digit PIN pairing works without server restart.
+pub fn build_dynamic_mtls_server_config(
+    identity: &DeviceIdentity,
+) -> Result<Arc<rustls::ServerConfig>> {
+    let provider = ring_provider();
+    let verifier = Arc::new(DynamicClientCertVerifier {
+        provider: provider.clone(),
+    });
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| CoreError::Crypto(format!("TLS 1.3 protocol version error: {e}")))?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(identity.cert_chain(), identity.private_key())
+        .map_err(|e| CoreError::Crypto(format!("server TLS cert config error: {e}")))?;
+    Ok(Arc::new(config))
+}
+
+pub type ObservedFingerprintSlot = Arc<std::sync::Mutex<Option<String>>>;
+
+/// Build a TLS 1.3 client config exclusively for the SPAKE2 6-digit PIN pairing exchange.
+/// Returns `(ClientConfig, observed_server_fingerprint_slot)`.
+pub fn build_pairing_tls_client_config(
+    identity: &DeviceIdentity,
+) -> Result<(Arc<rustls::ClientConfig>, ObservedFingerprintSlot)> {
+    let provider = ring_provider();
+    let observed = Arc::new(std::sync::Mutex::new(None));
+    let verifier = Arc::new(PairingServerCertVerifier {
+        observed_fingerprint: observed.clone(),
+        provider: provider.clone(),
+    });
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| CoreError::Crypto(format!("TLS 1.3 protocol version error: {e}")))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_client_auth_cert(identity.cert_chain(), identity.private_key())
+        .map_err(|e| CoreError::Crypto(format!("client pairing TLS cert config error: {e}")))?;
+    Ok((Arc::new(config), observed))
 }
 
 /// Build a strict mTLS `rustls::ClientConfig` pinned to the expected server fingerprint.

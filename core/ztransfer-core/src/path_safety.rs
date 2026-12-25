@@ -185,3 +185,88 @@ fn split_stem_ext(name: &str) -> (&str, Option<&str>) {
     }
     (name, None)
 }
+
+/// Resolve a conflict-safe top-level folder name inside `target_dir` so dropping a folder
+/// named `Photos` when `Photos` (or `photos`) already exists produces `Photos (1)` without
+/// merging or overwriting existing user folders.
+pub fn resolve_safe_folder_root(
+    target_dir: &Path,
+    folder_name: &str,
+    policy: ConflictPolicy,
+) -> Result<(String, PathBuf)> {
+    let rel = validate_relative_path(folder_name)?;
+    if rel.components().count() != 1 {
+        return Err(CoreError::InvalidPath(
+            "top-level folder name must be a single path segment".into(),
+        ));
+    }
+    std::fs::create_dir_all(target_dir)?;
+    let canonical_root = std::fs::canonicalize(target_dir)?;
+    let existing_lower: HashSet<String> = std::fs::read_dir(&canonical_root)?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+
+    let collides = |name: &str| -> bool {
+        existing_lower.contains(&name.to_ascii_lowercase()) || canonical_root.join(name).exists()
+    };
+
+    if !collides(folder_name) {
+        let dir_path = canonical_root.join(folder_name);
+        std::fs::create_dir_all(&dir_path)?;
+        return Ok((folder_name.to_string(), dir_path));
+    }
+
+    match policy {
+        ConflictPolicy::Reject => Err(CoreError::InvalidPath(format!(
+            "destination folder already exists: {folder_name}"
+        ))),
+        ConflictPolicy::Rename => {
+            for counter in 1u32..=10_000 {
+                let candidate = format!("{folder_name} ({counter})");
+                if !collides(&candidate) {
+                    let dir_path = canonical_root.join(&candidate);
+                    std::fs::create_dir_all(&dir_path)?;
+                    return Ok((candidate, dir_path));
+                }
+            }
+            Err(CoreError::InvalidPath(
+                "unable to allocate non-colliding folder name".into(),
+            ))
+        }
+    }
+}
+
+/// Safely create an empty directory strictly inside `target_dir` without symlink escapes.
+pub fn create_safe_empty_dir(target_dir: &Path, raw_relative_dir: &str) -> Result<PathBuf> {
+    let rel = validate_relative_path(raw_relative_dir)?;
+    std::fs::create_dir_all(target_dir)?;
+    let canonical_root = std::fs::canonicalize(target_dir)?;
+
+    let mut current = canonical_root.clone();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            return Err(CoreError::InvalidPath("invalid directory component".into()));
+        };
+        current.push(seg);
+        if current.exists() {
+            let meta = std::fs::symlink_metadata(&current)?;
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::InvalidPath(format!(
+                    "symlink directory escape rejected: {}",
+                    current.display()
+                )));
+            }
+            let canon = std::fs::canonicalize(&current)?;
+            if !canon.starts_with(&canonical_root) {
+                return Err(CoreError::InvalidPath(
+                    "directory escapes approved target root".into(),
+                ));
+            }
+        } else {
+            std::fs::create_dir(&current)?;
+        }
+    }
+    Ok(current)
+}

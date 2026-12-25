@@ -16,6 +16,7 @@
 /apps/harmony/*/oh_modules/
 /apps/harmony/build/
 /apps/harmony/*/build/
+/apps/harmony/entry/libs/
 /apps/harmony/local.properties
 /apps/harmony/.idea/
 

@@ -1,16 +1,28 @@
 // Copyright 2026 ZTransfer Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::compression::{
+    decode_payload, unpack_small_file_bundle, CompressionAlgo, HDR_COMPRESSION, HDR_RAW_LENGTH,
+    MAX_BUNDLE_RAW_BYTES,
+};
 use crate::crypto::{
-    build_mtls_server_config, cert_fingerprint_sha256, now_unix_secs, verify_transfer_token,
-    DeviceIdentity,
+    build_dynamic_mtls_server_config, cert_fingerprint_sha256, now_unix_secs,
+    verify_transfer_token, DeviceIdentity,
 };
 use crate::error::{ApiError, CoreError, Result};
 use crate::fault::{FaultInjector, FaultPoint};
-use crate::path_safety::{resolve_safe_destination, validate_relative_path};
+use crate::pake::{
+    PairFinishRequest, PairFinishResponse, PairSessionState, PairStartRequest, PairStartResponse,
+    PairingManager,
+};
+use crate::path_safety::{
+    create_safe_empty_dir, resolve_safe_destination, resolve_safe_folder_root,
+    validate_relative_path,
+};
 use crate::protocol::{
-    CancelRequest, CancelResponse, ChunkAckResponse, CompletePullRequest, CompletePullResponse,
-    FileManifest, FinalizeRequest, FinalizeResponse, HealthResponse, OffersListResponse,
+    BundleAckResponse, CancelRequest, CancelResponse, ChunkAckResponse, CompletePullRequest,
+    CompletePullResponse, ConflictPolicy, FileManifest, FinalizeRequest, FinalizeResponse,
+    HealthResponse, OffersListResponse, ProposeBatchRequest, ProposeBatchResponse,
     ProposeTransferRequest, ProposeTransferResponse, RespondOfferRequest, RespondOfferResponse,
     TransferDirection, TransferStatus, TransferStatusResponse, HDR_AUTH, HDR_CHUNK_SHA256,
     HDR_FILE_VERSION, HDR_LENGTH, HDR_OFFSET, PROTOCOL_VERSION,
@@ -19,7 +31,7 @@ use crate::storage::{
     atomic_commit_file, build_file_manifest, check_disk_space, compute_file_sha256,
     open_staging_file, read_chunk_at, sha256_bytes, staging_temp_path, write_all_at,
 };
-use crate::store::{StateStore, TransferRecord};
+use crate::store::{BatchRecord, PairedPeer, StateStore, TransferRecord};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -29,8 +41,8 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use serde::Serialize;
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_rustls::TlsAcceptor;
@@ -69,21 +81,34 @@ pub struct ServerConfig {
 
 #[derive(Clone)]
 struct ServerState {
-    receive_dir: PathBuf,
+    receive_dir: Arc<RwLock<PathBuf>>,
     identity: DeviceIdentity,
+    nickname: Arc<RwLock<String>>,
     store: StateStore,
     accept_policy: AcceptPolicy,
     fault_injector: FaultInjector,
+    pairing: PairingManager,
 }
 
 /// Handle to a running background ZTransfer server.
 pub struct RunningServer {
     pub local_addr: SocketAddr,
+    pub pairing: PairingManager,
+    receive_dir: Arc<RwLock<PathBuf>>,
+    nickname: Arc<RwLock<String>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join_handle: tokio::task::JoinHandle<()>,
 }
 
 impl RunningServer {
+    pub fn set_receive_dir(&self, dir: PathBuf) {
+        *self.receive_dir.write().unwrap() = dir;
+    }
+
+    pub fn set_nickname(&self, name: String) {
+        *self.nickname.write().unwrap() = name;
+    }
+
     pub async fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
@@ -93,22 +118,29 @@ impl RunningServer {
 }
 
 /// Start an HTTPS/mTLS ZTransfer server on `config.bind_addr`.
+/// Uses TLS 1.3 with mandatory client certificates; unpaired peers may ONLY reach
+/// `/api/v1/pair/*` (SPAKE2 6-digit PIN), while all transfer/batch/offer/health endpoints
+/// strictly require the verified client certificate fingerprint to exist in `StateStore`.
 pub async fn start_server(config: ServerConfig) -> Result<RunningServer> {
     std::fs::create_dir_all(&config.receive_dir)?;
-    let peers = config.store.list_paired_peers()?;
-    let allowed_fps: Vec<String> = peers.into_iter().map(|p| p.peer_fingerprint).collect();
-    let tls_cfg = build_mtls_server_config(&config.identity, allowed_fps)?;
+    let tls_cfg = build_dynamic_mtls_server_config(&config.identity)?;
     let acceptor = TlsAcceptor::from(tls_cfg);
 
     let listener = TcpListener::bind(config.bind_addr).await?;
     let local_addr = listener.local_addr()?;
 
+    let pairing = PairingManager::new();
+    let receive_dir = Arc::new(RwLock::new(config.receive_dir));
+    let nickname = Arc::new(RwLock::new(config.identity.display_name.clone()));
+
     let state = Arc::new(ServerState {
-        receive_dir: config.receive_dir,
+        receive_dir: receive_dir.clone(),
         identity: config.identity,
+        nickname: nickname.clone(),
         store: config.store,
         accept_policy: config.accept_policy,
         fault_injector: config.fault_injector,
+        pairing: pairing.clone(),
     });
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -167,6 +199,9 @@ pub async fn start_server(config: ServerConfig) -> Result<RunningServer> {
 
     Ok(RunningServer {
         local_addr,
+        pairing,
+        receive_dir,
+        nickname,
         shutdown_tx: Some(shutdown_tx),
         join_handle,
     })
@@ -195,6 +230,28 @@ async fn dispatch_request(
 ) -> Result<Response<Full<Bytes>>> {
     let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
 
+    // SPAKE2 6-digit PIN pairing routes (accessible to any TLS 1.3 client presenting a valid cert;
+    // security is enforced by SPAKE2 key confirmation bound to both cert fingerprints).
+    match (&method, segments.as_slice()) {
+        (&Method::POST, ["api", "v1", "pair", "start"]) => {
+            return handle_pair_start(state, peer_fp, req).await;
+        }
+        (&Method::POST, ["api", "v1", "pair", session_id, "poll"]) => {
+            return handle_pair_poll(state, peer_fp, session_id).await;
+        }
+        (&Method::POST, ["api", "v1", "pair", session_id, "finish"]) => {
+            return handle_pair_finish(state, peer_fp, session_id, req).await;
+        }
+        _ => {}
+    }
+
+    // ALL non-pairing routes STRICTLY require the client's verified TLS certificate fingerprint
+    // to be present in `StateStore` (paired / trusted).
+    let paired_peer = state
+        .store
+        .get_paired_peer(peer_fp)?
+        .ok_or_else(|| CoreError::AuthInvalidOrExpired("peer certificate is not paired".into()))?;
+
     match (method, segments.as_slice()) {
         (Method::GET, ["api", "v1", "health"]) => {
             let body = HealthResponse {
@@ -205,35 +262,47 @@ async fn dispatch_request(
             json_response(StatusCode::OK, &body)
         }
         (Method::POST, ["api", "v1", "transfers", "propose"]) => {
-            handle_propose(state, peer_fp, req).await
+            handle_propose(state, &paired_peer, req).await
         }
         (Method::GET, ["api", "v1", "transfers", transfer_id, "status"]) => {
-            handle_status(state, peer_fp, transfer_id).await
+            handle_status(state, &paired_peer.peer_fingerprint, transfer_id).await
         }
         (Method::PUT, ["api", "v1", "transfers", transfer_id, "chunks", chunk_idx_str]) => {
             let chunk_index: u64 = chunk_idx_str
                 .parse()
                 .map_err(|_| CoreError::InvalidChunkBounds("invalid chunk index".into()))?;
-            handle_put_chunk(state, peer_fp, transfer_id, chunk_index, req).await
+            handle_put_chunk(state, &paired_peer, transfer_id, chunk_index, req).await
         }
         (Method::POST, ["api", "v1", "transfers", transfer_id, "finalize"]) => {
-            handle_finalize(state, peer_fp, transfer_id, req).await
+            handle_finalize(state, &paired_peer, transfer_id, req).await
         }
         (Method::POST, ["api", "v1", "transfers", transfer_id, "cancel"]) => {
-            handle_cancel(state, peer_fp, transfer_id, req).await
+            handle_cancel(state, &paired_peer, transfer_id, req).await
         }
-        (Method::GET, ["api", "v1", "offers"]) => handle_list_offers(state, peer_fp).await,
+        (Method::POST, ["api", "v1", "batches", "propose"]) => {
+            handle_propose_batch(state, &paired_peer, req).await
+        }
+        (Method::PUT, ["api", "v1", "batches", batch_id, "bundles", bundle_idx_str]) => {
+            let bundle_index: u64 = bundle_idx_str
+                .parse()
+                .map_err(|_| CoreError::InvalidChunkBounds("invalid bundle index".into()))?;
+            handle_put_bundle(state, &paired_peer, batch_id, bundle_index, req).await
+        }
+        (Method::GET, ["api", "v1", "offers"]) => {
+            handle_list_offers(state, &paired_peer.peer_fingerprint).await
+        }
         (Method::POST, ["api", "v1", "offers", transfer_id, "respond"]) => {
-            handle_respond_offer(state, peer_fp, transfer_id, req).await
+            handle_respond_offer(state, &paired_peer, transfer_id, req).await
         }
         (Method::GET, ["api", "v1", "offers", transfer_id, "chunks", chunk_idx_str]) => {
             let chunk_index: u64 = chunk_idx_str
                 .parse()
                 .map_err(|_| CoreError::InvalidChunkBounds("invalid chunk index".into()))?;
-            handle_get_offer_chunk(state, peer_fp, transfer_id, chunk_index, req.headers()).await
+            handle_get_offer_chunk(state, &paired_peer, transfer_id, chunk_index, req.headers())
+                .await
         }
         (Method::POST, ["api", "v1", "offers", transfer_id, "complete"]) => {
-            handle_complete_offer(state, peer_fp, transfer_id, req).await
+            handle_complete_offer(state, &paired_peer, transfer_id, req).await
         }
         _ => Err(CoreError::TransferNotFound(format!(
             "unknown route: {path}"
@@ -241,19 +310,79 @@ async fn dispatch_request(
     }
 }
 
+async fn handle_pair_start(
+    state: Arc<ServerState>,
+    peer_fp: &str,
+    req: Request<Incoming>,
+) -> Result<Response<Full<Bytes>>> {
+    let body = read_body_bytes(req, 64 * 1024).await?;
+    let start_req: PairStartRequest = serde_json::from_slice(&body)?;
+    let session_id = start_req.session_id.clone();
+    let pair_state = state
+        .pairing
+        .register_incoming(start_req, peer_fp.to_string())?;
+    let resp = PairStartResponse {
+        session_id,
+        state: pair_state,
+        responder_nickname: state.nickname.read().unwrap().clone(),
+        responder_fingerprint: state.identity.fingerprint.clone(),
+    };
+    json_response(StatusCode::OK, &resp)
+}
+
+async fn handle_pair_poll(
+    state: Arc<ServerState>,
+    peer_fp: &str,
+    session_id: &str,
+) -> Result<Response<Full<Bytes>>> {
+    let nick = state.nickname.read().unwrap().clone();
+    let resp = state
+        .pairing
+        .poll(session_id, peer_fp, &state.identity.fingerprint, &nick)?;
+    json_response(StatusCode::OK, &resp)
+}
+
+async fn handle_pair_finish(
+    state: Arc<ServerState>,
+    peer_fp: &str,
+    session_id: &str,
+    req: Request<Incoming>,
+) -> Result<Response<Full<Bytes>>> {
+    let body = read_body_bytes(req, 16 * 1024).await?;
+    let fin_req: PairFinishRequest = serde_json::from_slice(&body)?;
+    let completed = state
+        .pairing
+        .finish(session_id, peer_fp, &fin_req.confirm_a_hex)?;
+
+    state.store.upsert_paired_peer(&PairedPeer {
+        peer_fingerprint: completed.peer_fingerprint,
+        display_name: completed.peer_nickname,
+        session_id: completed.session_id.clone(),
+        session_secret: completed.session_secret,
+        paired_at: now_unix_secs(),
+        trusted: completed.trust_long_term,
+        auto_accept: false,
+        default_save_dir: None,
+    })?;
+
+    json_response(
+        StatusCode::OK,
+        &PairFinishResponse {
+            session_id: completed.session_id,
+            state: PairSessionState::Completed,
+            trusted_by_responder: completed.trust_long_term,
+        },
+    )
+}
+
 fn require_auth(
-    state: &ServerState,
+    peer: &PairedPeer,
     headers: &HeaderMap,
     transfer_id: &str,
     sender_fp: &str,
     receiver_fp: &str,
     direction: TransferDirection,
-    peer_fp: &str,
 ) -> Result<()> {
-    let peer = state
-        .store
-        .get_paired_peer(peer_fp)?
-        .ok_or_else(|| CoreError::AuthInvalidOrExpired("peer is not paired".into()))?;
     let token = headers
         .get(HDR_AUTH)
         .and_then(|v| v.to_str().ok())
@@ -267,6 +396,17 @@ fn require_auth(
         direction,
         now_unix_secs(),
     )
+}
+
+fn effective_receive_dir(state: &ServerState, peer: &PairedPeer) -> PathBuf {
+    if peer.trusted && peer.auto_accept {
+        if let Some(custom) = &peer.default_save_dir {
+            if !custom.trim().is_empty() {
+                return PathBuf::from(custom);
+            }
+        }
+    }
+    state.receive_dir.read().unwrap().clone()
 }
 
 async fn read_body_bytes(req: Request<Incoming>, max_bytes: usize) -> Result<Bytes> {
@@ -288,9 +428,10 @@ async fn read_body_bytes(req: Request<Incoming>, max_bytes: usize) -> Result<Byt
 
 async fn handle_propose(
     state: Arc<ServerState>,
-    peer_fp: &str,
+    peer: &PairedPeer,
     req: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>> {
+    let peer_fp = peer.peer_fingerprint.as_str();
     let headers = req.headers().clone();
     let body = read_body_bytes(req, 1024 * 1024).await?;
     let propose: ProposeTransferRequest = serde_json::from_slice(&body)?;
@@ -308,19 +449,17 @@ async fn handle_propose(
     }
 
     require_auth(
-        &state,
+        peer,
         &headers,
         &propose.transfer_id,
         peer_fp,
         &state.identity.fingerprint,
         TransferDirection::Upload,
-        peer_fp,
     )?;
 
     propose.manifest.validate()?;
     let _ = validate_relative_path(&propose.manifest.relative_path)?;
 
-    // Resume path if transfer already exists.
     if let Some(existing) = state.store.get_transfer(&propose.transfer_id)? {
         if existing.peer_fingerprint != peer_fp {
             return Err(CoreError::AuthInvalidOrExpired(
@@ -356,18 +495,21 @@ async fn handle_propose(
         return json_response(StatusCode::OK, &resp);
     }
 
-    // Check receiver confirmation policy before writing anything to disk.
-    if let Err(reason) = state.accept_policy.decide(&propose.manifest, peer_fp) {
-        return Err(CoreError::TransferRejected(reason));
+    // Trusted peer with per-device auto_accept bypasses UI confirmation prompt (while keeping
+    // disk-space check, path safety, and non-overwriting rename policy intact!).
+    if !(peer.trusted && peer.auto_accept) {
+        if let Err(reason) = state.accept_policy.decide(&propose.manifest, peer_fp) {
+            return Err(CoreError::TransferRejected(reason));
+        }
     }
 
-    // Check destination storage capacity before allocating temp file.
+    let recv_dir = effective_receive_dir(&state, peer);
     state
         .fault_injector
         .trigger(FaultPoint::SimulatedDiskFull, None)?;
-    check_disk_space(&state.receive_dir, propose.manifest.size_bytes)?;
+    check_disk_space(&recv_dir, propose.manifest.size_bytes)?;
 
-    let temp_path = staging_temp_path(&state.receive_dir, &propose.transfer_id)?;
+    let temp_path = staging_temp_path(&recv_dir, &propose.transfer_id)?;
     let _ = open_staging_file(&temp_path)?;
 
     let record = TransferRecord {
@@ -436,20 +578,20 @@ async fn handle_status(
 
 async fn handle_put_chunk(
     state: Arc<ServerState>,
-    peer_fp: &str,
+    peer: &PairedPeer,
     transfer_id: &str,
     chunk_index: u64,
     req: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>> {
+    let peer_fp = peer.peer_fingerprint.as_str();
     let headers = req.headers().clone();
     require_auth(
-        &state,
+        peer,
         &headers,
         transfer_id,
         peer_fp,
         &state.identity.fingerprint,
         TransferDirection::Upload,
-        peer_fp,
     )?;
 
     let record = state
@@ -490,7 +632,7 @@ async fn handle_put_chunk(
         ));
     }
 
-    let (expected_offset, expected_len) = record.manifest.chunk_bounds(chunk_index)?;
+    let (expected_offset, expected_raw_len) = record.manifest.chunk_bounds(chunk_index)?;
     let hdr_offset: u64 = header_str(&headers, HDR_OFFSET)?
         .parse()
         .map_err(|_| CoreError::InvalidChunkBounds("invalid X-ZTransfer-Offset".into()))?;
@@ -499,33 +641,58 @@ async fn handle_put_chunk(
         .map_err(|_| CoreError::InvalidChunkBounds("invalid X-ZTransfer-Length".into()))?;
     let expected_sha = header_str(&headers, HDR_CHUNK_SHA256)?.to_string();
 
-    if hdr_offset != expected_offset || hdr_len != expected_len {
+    let algo = headers
+        .get(HDR_COMPRESSION)
+        .and_then(|v| v.to_str().ok())
+        .map(CompressionAlgo::parse)
+        .transpose()?
+        .unwrap_or(CompressionAlgo::None);
+
+    let declared_raw_len: u32 = headers
+        .get(HDR_RAW_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            s.parse::<u32>()
+                .map_err(|_| CoreError::InvalidChunkBounds("invalid X-ZTransfer-Raw-Length".into()))
+        })
+        .transpose()?
+        .unwrap_or(hdr_len);
+
+    if hdr_offset != expected_offset || declared_raw_len != expected_raw_len {
         return Err(CoreError::InvalidChunkBounds(format!(
-            "expected offset={expected_offset} len={expected_len}, got offset={hdr_offset} len={hdr_len}"
+            "expected offset={expected_offset} raw_len={expected_raw_len}, got offset={hdr_offset} raw_len={declared_raw_len}"
         )));
     }
 
-    let body = read_body_bytes(req, (expected_len as usize).saturating_add(1)).await?;
-    if body.len() != expected_len as usize {
+    let max_wire = (expected_raw_len as usize).saturating_add(4096);
+    let wire_body = read_body_bytes(req, max_wire).await?;
+    if wire_body.len() != hdr_len as usize {
         return Err(CoreError::InvalidChunkBounds(format!(
-            "body length {} != declared length {}",
-            body.len(),
-            expected_len
+            "wire body length {} != declared X-ZTransfer-Length {}",
+            wire_body.len(),
+            hdr_len
         )));
     }
 
-    let actual_sha = sha256_bytes(&body);
+    // Decompress (if zstd) and verify SHA-256 of the RAW uncompressed chunk bytes!
+    let raw_bytes = tokio::task::spawn_blocking(move || {
+        decode_payload(algo, &wire_body, expected_raw_len as usize)
+    })
+    .await
+    .map_err(|e| CoreError::Transport(format!("decompress task failed: {e}")))??;
+
+    let actual_sha = sha256_bytes(&raw_bytes);
     if actual_sha != expected_sha {
         return Err(CoreError::ChecksumMismatch(format!(
             "chunk {chunk_index} digest mismatch: expected {expected_sha}, got {actual_sha}"
         )));
     }
 
-    // Check simulated or real disk full before writing chunk.
+    let recv_dir = effective_receive_dir(&state, peer);
     if let Err(err) = state
         .fault_injector
         .trigger(FaultPoint::SimulatedDiskFull, Some(chunk_index))
-        .and_then(|()| check_disk_space(&state.receive_dir, u64::from(expected_len)))
+        .and_then(|()| check_disk_space(&recv_dir, u64::from(expected_raw_len)))
     {
         let _ = state.store.update_status(
             transfer_id,
@@ -539,16 +706,11 @@ async fn handle_put_chunk(
         .fault_injector
         .trigger(FaultPoint::BeforeTempWrite, Some(chunk_index))?;
 
-    // Strict write-ahead order:
-    // 1. Write chunk at exact 64-bit offset
-    // 2. sync_data() to durable storage
-    // 3. Commit SQLite transaction
-    // 4. Send HTTP 200 ACK
     let temp_path = PathBuf::from(&record.temp_path);
     let fi = state.fault_injector.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {
         let file = open_staging_file(&temp_path)?;
-        write_all_at(&file, expected_offset, &body)?;
+        write_all_at(&file, expected_offset, &raw_bytes)?;
         fi.trigger(FaultPoint::AfterTempWriteBeforeFsync, Some(chunk_index))?;
         file.sync_data()?;
         fi.trigger(FaultPoint::AfterFsyncBeforeDbCommit, Some(chunk_index))?;
@@ -561,7 +723,7 @@ async fn handle_put_chunk(
         transfer_id,
         chunk_index,
         expected_offset,
-        expected_len,
+        expected_raw_len,
         &actual_sha,
     )?;
 
@@ -581,19 +743,19 @@ async fn handle_put_chunk(
 
 async fn handle_finalize(
     state: Arc<ServerState>,
-    peer_fp: &str,
+    peer: &PairedPeer,
     transfer_id: &str,
     req: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>> {
+    let peer_fp = peer.peer_fingerprint.as_str();
     let headers = req.headers().clone();
     require_auth(
-        &state,
+        peer,
         &headers,
         transfer_id,
         peer_fp,
         &state.identity.fingerprint,
         TransferDirection::Upload,
-        peer_fp,
     )?;
 
     let body = read_body_bytes(req, 64 * 1024).await?;
@@ -609,7 +771,6 @@ async fn handle_finalize(
         ));
     }
 
-    // Idempotent completion receipt recovery (lost ACK).
     if record.status == TransferStatus::Completed {
         let final_sha = record.final_sha256.clone().unwrap_or_default();
         if final_sha != fin_req.expected_file_sha256 {
@@ -636,9 +797,6 @@ async fn handle_finalize(
 
     let temp_path = PathBuf::from(&record.temp_path);
 
-    // Crash recovery for `AfterFileCommitBeforeFinalizeDb`:
-    // Temp file was already atomically moved to `candidate_final_path`, but SQLite
-    // crashed before marking `completed`. Verify candidate file intact and complete without duplicates!
     if !temp_path.exists() {
         if let Some(cand_str) = &record.candidate_final_path {
             let cand_path = PathBuf::from(cand_str);
@@ -684,7 +842,6 @@ async fn handle_finalize(
         )));
     }
 
-    // Stream temp file to compute full-file SHA-256 and verify exact length.
     let temp_for_hash = temp_path.clone();
     let (actual_size, actual_sha) =
         tokio::task::spawn_blocking(move || compute_file_sha256(&temp_for_hash))
@@ -702,14 +859,13 @@ async fn handle_finalize(
         return Err(CoreError::TempFileCorrupted(msg));
     }
 
-    // Resolve safe non-overwriting destination path.
+    let recv_dir = effective_receive_dir(&state, peer);
     let dest_path = resolve_safe_destination(
-        &state.receive_dir,
+        &recv_dir,
         &record.manifest.relative_path,
         record.conflict_policy,
     )?;
 
-    // Record candidate final path before atomic rename for crash recovery.
     state
         .store
         .set_candidate_final_path(transfer_id, &dest_path)?;
@@ -744,19 +900,19 @@ async fn handle_finalize(
 
 async fn handle_cancel(
     state: Arc<ServerState>,
-    peer_fp: &str,
+    peer: &PairedPeer,
     transfer_id: &str,
     req: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>> {
+    let peer_fp = peer.peer_fingerprint.as_str();
     let headers = req.headers().clone();
     require_auth(
-        &state,
+        peer,
         &headers,
         transfer_id,
         peer_fp,
         &state.identity.fingerprint,
         TransferDirection::Upload,
-        peer_fp,
     )?;
     let body = read_body_bytes(req, 16 * 1024).await?;
     let cancel_req: CancelRequest = serde_json::from_slice(&body)?;
@@ -771,10 +927,9 @@ async fn handle_cancel(
         ));
     }
 
+    let recv_dir = effective_receive_dir(&state, peer);
     let temp_cleaned = if cancel_req.discard_partial && record.status != TransferStatus::Completed {
-        state
-            .store
-            .safe_cleanup_temp_file(transfer_id, &state.receive_dir)?
+        state.store.safe_cleanup_temp_file(transfer_id, &recv_dir)?
     } else {
         false
     };
@@ -793,6 +948,244 @@ async fn handle_cancel(
     json_response(StatusCode::OK, &resp)
 }
 
+async fn handle_propose_batch(
+    state: Arc<ServerState>,
+    peer: &PairedPeer,
+    req: Request<Incoming>,
+) -> Result<Response<Full<Bytes>>> {
+    let peer_fp = peer.peer_fingerprint.as_str();
+    let headers = req.headers().clone();
+    let body = read_body_bytes(req, 2 * 1024 * 1024).await?;
+    let propose: ProposeBatchRequest = serde_json::from_slice(&body)?;
+
+    require_auth(
+        peer,
+        &headers,
+        &propose.batch_id,
+        peer_fp,
+        &state.identity.fingerprint,
+        TransferDirection::Upload,
+    )?;
+
+    let recv_dir = effective_receive_dir(&state, peer);
+    if let Some(existing) = state.store.get_batch(&propose.batch_id)? {
+        if existing.peer_fingerprint != peer_fp {
+            return Err(CoreError::AuthInvalidOrExpired(
+                "batch belongs to a different peer".into(),
+            ));
+        }
+        let committed_bundles = state.store.get_committed_bundles(&propose.batch_id)?;
+        return json_response(
+            StatusCode::OK,
+            &ProposeBatchResponse {
+                accepted: true,
+                batch_id: existing.batch_id,
+                resolved_root_folder: existing.resolved_root_folder,
+                committed_bundles,
+                empty_dirs_created: 0,
+                reason: None,
+            },
+        );
+    }
+
+    if !(peer.trusted && peer.auto_accept) {
+        let synthetic_manifest = FileManifest {
+            relative_path: propose
+                .top_level_folder
+                .clone()
+                .unwrap_or_else(|| format!("{} 个文件", propose.total_files)),
+            size_bytes: propose.total_bytes,
+            mtime_unix_ns: 0,
+            chunk_size: crate::protocol::DEFAULT_CHUNK_SIZE,
+            total_chunks: propose.total_bundles,
+            head_sha256: String::new(),
+            tail_sha256: String::new(),
+            file_version_hash: propose.batch_id.clone(),
+        };
+        if let Err(reason) = state.accept_policy.decide(&synthetic_manifest, peer_fp) {
+            return Err(CoreError::TransferRejected(reason));
+        }
+    }
+
+    check_disk_space(&recv_dir, propose.total_bytes)?;
+
+    let resolved_root = match &propose.top_level_folder {
+        Some(orig) => {
+            let (resolved_name, _) =
+                resolve_safe_folder_root(&recv_dir, orig, propose.conflict_policy)?;
+            Some(resolved_name)
+        }
+        None => None,
+    };
+
+    // Recreate all empty directories verbatim (rewriting top-level folder if renamed!).
+    let mut created = 0usize;
+    for dir in &propose.empty_dirs {
+        let mapped = rewrite_batch_rel_path(
+            dir,
+            propose.top_level_folder.as_deref(),
+            resolved_root.as_deref(),
+        );
+        let _ = create_safe_empty_dir(&recv_dir, &mapped)?;
+        created += 1;
+    }
+
+    state.store.create_batch(&BatchRecord {
+        batch_id: propose.batch_id.clone(),
+        peer_fingerprint: peer_fp.to_string(),
+        original_root_folder: propose.top_level_folder,
+        resolved_root_folder: resolved_root.clone(),
+        total_files: propose.total_files,
+        total_bytes: propose.total_bytes,
+        total_bundles: propose.total_bundles,
+        status: TransferStatus::InProgress,
+    })?;
+
+    json_response(
+        StatusCode::OK,
+        &ProposeBatchResponse {
+            accepted: true,
+            batch_id: propose.batch_id,
+            resolved_root_folder: resolved_root,
+            committed_bundles: Vec::new(),
+            empty_dirs_created: created,
+            reason: None,
+        },
+    )
+}
+
+async fn handle_put_bundle(
+    state: Arc<ServerState>,
+    peer: &PairedPeer,
+    batch_id: &str,
+    bundle_index: u64,
+    req: Request<Incoming>,
+) -> Result<Response<Full<Bytes>>> {
+    let peer_fp = peer.peer_fingerprint.as_str();
+    let headers = req.headers().clone();
+    require_auth(
+        peer,
+        &headers,
+        batch_id,
+        peer_fp,
+        &state.identity.fingerprint,
+        TransferDirection::Upload,
+    )?;
+
+    let batch = state
+        .store
+        .get_batch(batch_id)?
+        .ok_or_else(|| CoreError::TransferNotFound(batch_id.to_string()))?;
+    if batch.peer_fingerprint != peer_fp {
+        return Err(CoreError::AuthInvalidOrExpired(
+            "batch belongs to a different peer".into(),
+        ));
+    }
+
+    let expected_raw_len: usize = header_str(&headers, HDR_RAW_LENGTH)?
+        .parse()
+        .map_err(|_| CoreError::InvalidChunkBounds("invalid raw length".into()))?;
+    if expected_raw_len as u64 > MAX_BUNDLE_RAW_BYTES * 2 {
+        return Err(CoreError::InvalidChunkBounds(
+            "bundle raw size exceeds safety limit".into(),
+        ));
+    }
+    let expected_sha = header_str(&headers, HDR_CHUNK_SHA256)?.to_string();
+    let algo = headers
+        .get(HDR_COMPRESSION)
+        .and_then(|v| v.to_str().ok())
+        .map(CompressionAlgo::parse)
+        .transpose()?
+        .unwrap_or(CompressionAlgo::None);
+
+    let wire = read_body_bytes(req, expected_raw_len + 8192).await?;
+    let raw = tokio::task::spawn_blocking(move || decode_payload(algo, &wire, expected_raw_len))
+        .await
+        .map_err(|e| CoreError::Transport(format!("bundle decode failed: {e}")))??;
+
+    let actual_sha = sha256_bytes(&raw);
+    if actual_sha != expected_sha {
+        return Err(CoreError::ChecksumMismatch(
+            "bundle SHA-256 mismatch".into(),
+        ));
+    }
+
+    let entries = tokio::task::spawn_blocking(move || unpack_small_file_bundle(&raw))
+        .await
+        .map_err(|e| CoreError::Transport(format!("bundle unpack failed: {e}")))??;
+
+    let recv_dir = effective_receive_dir(&state, peer);
+    let orig_root = batch.original_root_folder.clone();
+    let resolved_root = batch.resolved_root_folder.clone();
+    let files_count = entries.len();
+
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        for entry in entries {
+            let mapped = rewrite_batch_rel_path(
+                &entry.relative_path,
+                orig_root.as_deref(),
+                resolved_root.as_deref(),
+            );
+            let dest = resolve_safe_destination(&recv_dir, &mapped, ConflictPolicy::Rename)?;
+            write_small_file_atomic(&dest, &entry.bytes)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| CoreError::Transport(format!("bundle write failed: {e}")))??;
+
+    let already = state.store.record_committed_bundle(
+        batch_id,
+        bundle_index,
+        files_count as u64,
+        expected_raw_len as u64,
+        &actual_sha,
+    )?;
+
+    json_response(
+        StatusCode::OK,
+        &BundleAckResponse {
+            batch_id: batch_id.to_string(),
+            bundle_index,
+            files_committed: files_count,
+            already_committed: already,
+        },
+    )
+}
+
+fn write_small_file_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(dest)?;
+    write_all_at(&f, 0, bytes)?;
+    f.sync_data()?;
+    Ok(())
+}
+
+pub fn rewrite_batch_rel_path(
+    rel: &str,
+    orig_root: Option<&str>,
+    resolved_root: Option<&str>,
+) -> String {
+    match (orig_root, resolved_root) {
+        (Some(orig), Some(res)) if orig != res => {
+            if rel == orig {
+                res.to_string()
+            } else if let Some(rest) = rel.strip_prefix(&format!("{orig}/")) {
+                format!("{res}/{rest}")
+            } else {
+                rel.to_string()
+            }
+        }
+        _ => rel.to_string(),
+    }
+}
+
 async fn handle_list_offers(
     state: Arc<ServerState>,
     peer_fp: &str,
@@ -803,19 +1196,19 @@ async fn handle_list_offers(
 
 async fn handle_respond_offer(
     state: Arc<ServerState>,
-    peer_fp: &str,
+    peer: &PairedPeer,
     transfer_id: &str,
     req: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>> {
+    let peer_fp = peer.peer_fingerprint.as_str();
     let headers = req.headers().clone();
     require_auth(
-        &state,
+        peer,
         &headers,
         transfer_id,
         &state.identity.fingerprint,
         peer_fp,
         TransferDirection::Pull,
-        peer_fp,
     )?;
     let body = read_body_bytes(req, 16 * 1024).await?;
     let respond: RespondOfferRequest = serde_json::from_slice(&body)?;
@@ -848,19 +1241,19 @@ async fn handle_respond_offer(
 
 async fn handle_get_offer_chunk(
     state: Arc<ServerState>,
-    peer_fp: &str,
+    peer: &PairedPeer,
     transfer_id: &str,
     chunk_index: u64,
     headers: &HeaderMap,
 ) -> Result<Response<Full<Bytes>>> {
+    let peer_fp = peer.peer_fingerprint.as_str();
     require_auth(
-        &state,
+        peer,
         headers,
         transfer_id,
         &state.identity.fingerprint,
         peer_fp,
         TransferDirection::Pull,
-        peer_fp,
     )?;
     let offer = state
         .store
@@ -878,7 +1271,6 @@ async fn handle_get_offer_chunk(
         )));
     }
 
-    // Re-check source file version before serving any chunk!
     let src_path = offer.source_path.clone();
     let rel_path = offer.manifest.relative_path.clone();
     let chunk_size = offer.manifest.chunk_size;
@@ -909,6 +1301,8 @@ async fn handle_get_offer_chunk(
         .header(http::header::CONTENT_TYPE, "application/octet-stream")
         .header(HDR_OFFSET, offset.to_string())
         .header(HDR_LENGTH, len.to_string())
+        .header(HDR_RAW_LENGTH, len.to_string())
+        .header(HDR_COMPRESSION, CompressionAlgo::None.as_str())
         .header(HDR_CHUNK_SHA256, chunk_sha)
         .header(HDR_FILE_VERSION, offer.manifest.file_version_hash)
         .body(Full::new(Bytes::from(data)))
@@ -920,19 +1314,19 @@ async fn handle_get_offer_chunk(
 
 async fn handle_complete_offer(
     state: Arc<ServerState>,
-    peer_fp: &str,
+    peer: &PairedPeer,
     transfer_id: &str,
     req: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>> {
+    let peer_fp = peer.peer_fingerprint.as_str();
     let headers = req.headers().clone();
     require_auth(
-        &state,
+        peer,
         &headers,
         transfer_id,
         &state.identity.fingerprint,
         peer_fp,
         TransferDirection::Pull,
-        peer_fp,
     )?;
     let body = read_body_bytes(req, 16 * 1024).await?;
     let complete: CompletePullRequest = serde_json::from_slice(&body)?;

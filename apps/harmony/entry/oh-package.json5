@@ -1,8 +1,10 @@
 {
   "name": "entry",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "ZTransfer HarmonyOS entry module",
   "main": "",
   "license": "Apache-2.0",
-  "dependencies": {}
+  "dependencies": {
+    "libztransfer_napi.so": "file:./src/main/cpp/types/libztransfer_napi"
+  }
 }

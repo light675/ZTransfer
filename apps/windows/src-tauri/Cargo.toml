@@ -1,6 +1,6 @@
 [package]
 name = "ztransfer-windows"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["ZTransfer Contributors"]
@@ -10,15 +10,13 @@ description = "ZTransfer Windows desktop client backed by ztransfer-core"
 tauri-build = { version = "2.0", features = [] }
 
 [dependencies]
-hex = "0.4"
-rand = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tauri = { version = "2.2", features = [] }
+tauri-plugin-dialog = "2.2"
 tokio = { version = "1.43", features = ["rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-uuid = { version = "1.11", features = ["v4"] }
 ztransfer-core = { path = "../../../core/ztransfer-core" }
 
 [target.'cfg(windows)'.dependencies]

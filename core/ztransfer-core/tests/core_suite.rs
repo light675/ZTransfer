@@ -72,6 +72,9 @@ async fn setup_paired_env(
             session_id: "sess-core-test".into(),
             session_secret: secret,
             paired_at: now_unix_secs(),
+            trusted: true,
+            auto_accept: false,
+            default_save_dir: None,
         })
         .unwrap();
 

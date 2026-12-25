@@ -36,6 +36,25 @@ pub struct PairedPeer {
     pub session_id: String,
     pub session_secret: [u8; 32],
     pub paired_at: i64,
+    /// True when the user explicitly chose "长期信任该设备".
+    pub trusted: bool,
+    /// True when the user enabled per-device "免确认自动保存到默认目录".
+    pub auto_accept: bool,
+    /// Optional custom default save directory for this trusted device.
+    pub default_save_dir: Option<String>,
+}
+
+/// Stored batch/folder transfer metadata for multi-file + empty-dir + bundle resume.
+#[derive(Debug, Clone)]
+pub struct BatchRecord {
+    pub batch_id: String,
+    pub peer_fingerprint: String,
+    pub original_root_folder: Option<String>,
+    pub resolved_root_folder: Option<String>,
+    pub total_files: u64,
+    pub total_bytes: u64,
+    pub total_bundles: u64,
+    pub status: TransferStatus,
 }
 
 /// Stored outgoing pull offer record (server-side PC -> phone).
@@ -74,7 +93,34 @@ impl StateStore {
                 display_name TEXT NOT NULL,
                 session_id TEXT NOT NULL,
                 session_secret_hex TEXT NOT NULL,
-                paired_at INTEGER NOT NULL
+                paired_at INTEGER NOT NULL,
+                trusted INTEGER NOT NULL DEFAULT 0,
+                auto_accept INTEGER NOT NULL DEFAULT 0,
+                default_save_dir TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS batches (
+                batch_id TEXT PRIMARY KEY,
+                peer_fingerprint TEXT NOT NULL,
+                original_root_folder TEXT,
+                resolved_root_folder TEXT,
+                total_files INTEGER NOT NULL,
+                total_bytes INTEGER NOT NULL,
+                total_bundles INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS committed_bundles (
+                batch_id TEXT NOT NULL,
+                bundle_index INTEGER NOT NULL,
+                file_count INTEGER NOT NULL,
+                raw_bytes INTEGER NOT NULL,
+                raw_sha256 TEXT NOT NULL,
+                committed_at INTEGER NOT NULL,
+                PRIMARY KEY (batch_id, bundle_index),
+                FOREIGN KEY (batch_id) REFERENCES batches(batch_id) ON DELETE CASCADE
             );
 
             CREATE TABLE IF NOT EXISTS transfers (
@@ -138,6 +184,18 @@ impl StateStore {
             );
             ",
         )?;
+        let _ = conn.execute(
+            "ALTER TABLE paired_peers ADD COLUMN trusted INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE paired_peers ADD COLUMN auto_accept INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE paired_peers ADD COLUMN default_save_dir TEXT",
+            [],
+        );
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -146,29 +204,72 @@ impl StateStore {
     pub fn upsert_paired_peer(&self, peer: &PairedPeer) -> Result<()> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
         conn.execute(
-            "INSERT INTO paired_peers (peer_fingerprint, display_name, session_id, session_secret_hex, paired_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO paired_peers (peer_fingerprint, display_name, session_id, session_secret_hex, paired_at, trusted, auto_accept, default_save_dir)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(peer_fingerprint) DO UPDATE SET
                display_name = excluded.display_name,
                session_id = excluded.session_id,
                session_secret_hex = excluded.session_secret_hex,
-               paired_at = excluded.paired_at",
+               paired_at = excluded.paired_at,
+               trusted = CASE WHEN excluded.trusted = 1 THEN 1 ELSE paired_peers.trusted END,
+               auto_accept = CASE WHEN excluded.auto_accept = 1 THEN 1 ELSE paired_peers.auto_accept END,
+               default_save_dir = COALESCE(excluded.default_save_dir, paired_peers.default_save_dir)",
             params![
                 peer.peer_fingerprint,
                 peer.display_name,
                 peer.session_id,
                 hex::encode(peer.session_secret),
                 peer.paired_at,
+                if peer.trusted { 1i64 } else { 0i64 },
+                if peer.auto_accept { 1i64 } else { 0i64 },
+                peer.default_save_dir,
             ],
         )?;
         Ok(())
+    }
+
+    pub fn set_peer_trust(&self, peer_fingerprint: &str, trusted: bool) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "UPDATE paired_peers SET trusted = ?1, auto_accept = CASE WHEN ?1 = 0 THEN 0 ELSE auto_accept END WHERE peer_fingerprint = ?2",
+            params![if trusted { 1i64 } else { 0i64 }, peer_fingerprint],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_peer_auto_accept(
+        &self,
+        peer_fingerprint: &str,
+        auto_accept: bool,
+        default_save_dir: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        // Auto-accept is ONLY permitted for long-term trusted peers.
+        conn.execute(
+            "UPDATE paired_peers SET auto_accept = CASE WHEN trusted = 1 THEN ?1 ELSE 0 END, default_save_dir = ?2 WHERE peer_fingerprint = ?3",
+            params![
+                if auto_accept { 1i64 } else { 0i64 },
+                default_save_dir,
+                peer_fingerprint
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn revoke_peer(&self, peer_fingerprint: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let rows = conn.execute(
+            "DELETE FROM paired_peers WHERE peer_fingerprint = ?1",
+            params![peer_fingerprint],
+        )?;
+        Ok(rows > 0)
     }
 
     pub fn get_paired_peer(&self, peer_fingerprint: &str) -> Result<Option<PairedPeer>> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
         let row = conn
             .query_row(
-                "SELECT peer_fingerprint, display_name, session_id, session_secret_hex, paired_at
+                "SELECT peer_fingerprint, display_name, session_id, session_secret_hex, paired_at, trusted, auto_accept, default_save_dir
                  FROM paired_peers WHERE peer_fingerprint = ?1",
                 params![peer_fingerprint],
                 |r| {
@@ -178,11 +279,24 @@ impl StateStore {
                         r.get::<_, String>(2)?,
                         r.get::<_, String>(3)?,
                         r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, Option<String>>(7)?,
                     ))
                 },
             )
             .optional()?;
-        if let Some((fp, display_name, session_id, secret_hex, paired_at)) = row {
+        if let Some((
+            fp,
+            display_name,
+            session_id,
+            secret_hex,
+            paired_at,
+            trusted,
+            auto_accept,
+            default_save_dir,
+        )) = row
+        {
             let bytes = hex::decode(secret_hex)
                 .map_err(|e| CoreError::Crypto(format!("corrupt session secret hex: {e}")))?;
             if bytes.len() != 32 {
@@ -196,6 +310,9 @@ impl StateStore {
                 session_id,
                 session_secret: secret,
                 paired_at,
+                trusted: trusted != 0,
+                auto_accept: auto_accept != 0,
+                default_save_dir,
             }))
         } else {
             Ok(None)
@@ -205,7 +322,7 @@ impl StateStore {
     pub fn list_paired_peers(&self) -> Result<Vec<PairedPeer>> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT peer_fingerprint, display_name, session_id, session_secret_hex, paired_at FROM paired_peers",
+            "SELECT peer_fingerprint, display_name, session_id, session_secret_hex, paired_at, trusted, auto_accept, default_save_dir FROM paired_peers ORDER BY trusted DESC, paired_at DESC",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -214,11 +331,23 @@ impl StateStore {
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, Option<String>>(7)?,
             ))
         })?;
         let mut peers = Vec::new();
         for item in rows {
-            let (fp, display_name, session_id, secret_hex, paired_at) = item?;
+            let (
+                fp,
+                display_name,
+                session_id,
+                secret_hex,
+                paired_at,
+                trusted,
+                auto_accept,
+                default_save_dir,
+            ) = item?;
             let bytes = hex::decode(secret_hex)
                 .map_err(|e| CoreError::Crypto(format!("corrupt session secret hex: {e}")))?;
             if bytes.len() == 32 {
@@ -230,10 +359,122 @@ impl StateStore {
                     session_id,
                     session_secret: secret,
                     paired_at,
+                    trusted: trusted != 0,
+                    auto_accept: auto_accept != 0,
+                    default_save_dir,
                 });
             }
         }
         Ok(peers)
+    }
+
+    pub fn create_batch(&self, batch: &BatchRecord) -> Result<()> {
+        let now = now_unix_secs();
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        conn.execute(
+            "INSERT OR IGNORE INTO batches (
+                batch_id, peer_fingerprint, original_root_folder, resolved_root_folder,
+                total_files, total_bytes, total_bundles, status, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                batch.batch_id,
+                batch.peer_fingerprint,
+                batch.original_root_folder,
+                batch.resolved_root_folder,
+                batch.total_files as i64,
+                batch.total_bytes as i64,
+                batch.total_bundles as i64,
+                batch.status.as_str(),
+                now,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_batch(&self, batch_id: &str) -> Result<Option<BatchRecord>> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        conn.query_row(
+            "SELECT batch_id, peer_fingerprint, original_root_folder, resolved_root_folder,
+                    total_files, total_bytes, total_bundles, status
+             FROM batches WHERE batch_id = ?1",
+            params![batch_id],
+            |r| {
+                let st_s: String = r.get(7)?;
+                Ok(BatchRecord {
+                    batch_id: r.get(0)?,
+                    peer_fingerprint: r.get(1)?,
+                    original_root_folder: r.get(2)?,
+                    resolved_root_folder: r.get(3)?,
+                    total_files: r.get::<_, i64>(4)? as u64,
+                    total_bytes: r.get::<_, i64>(5)? as u64,
+                    total_bundles: r.get::<_, i64>(6)? as u64,
+                    status: TransferStatus::parse(&st_s).unwrap_or(TransferStatus::InProgress),
+                })
+            },
+        )
+        .optional()
+        .map_err(CoreError::from)
+    }
+
+    pub fn record_committed_bundle(
+        &self,
+        batch_id: &str,
+        bundle_index: u64,
+        file_count: u64,
+        raw_bytes: u64,
+        raw_sha256: &str,
+    ) -> Result<bool> {
+        let now = now_unix_secs();
+        let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let tx = conn.transaction()?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT raw_sha256 FROM committed_bundles WHERE batch_id = ?1 AND bundle_index = ?2",
+                params![batch_id, bundle_index as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(prev) = existing {
+            if prev != raw_sha256 {
+                return Err(CoreError::ChunkConflict(format!(
+                    "bundle {bundle_index} already committed with different digest"
+                )));
+            }
+            tx.commit()?;
+            return Ok(true);
+        }
+        tx.execute(
+            "INSERT INTO committed_bundles (batch_id, bundle_index, file_count, raw_bytes, raw_sha256, committed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                batch_id,
+                bundle_index as i64,
+                file_count as i64,
+                raw_bytes as i64,
+                raw_sha256,
+                now
+            ],
+        )?;
+        tx.execute(
+            "UPDATE batches SET updated_at = ?1 WHERE batch_id = ?2",
+            params![now, batch_id],
+        )?;
+        tx.commit()?;
+        Ok(false)
+    }
+
+    pub fn get_committed_bundles(&self, batch_id: &str) -> Result<Vec<u64>> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT bundle_index FROM committed_bundles WHERE batch_id = ?1 ORDER BY bundle_index ASC",
+        )?;
+        let rows = stmt.query_map(params![batch_id], |r| Ok(r.get::<_, i64>(0)? as u64))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     pub fn create_transfer(&self, record: &TransferRecord) -> Result<()> {

@@ -1,25 +1,36 @@
 // Copyright 2026 ZTransfer Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::compression::{
+    pack_small_file_bundle, scan_transfer_inputs, AdaptiveCompressor, CompressionAlgo,
+    HDR_COMPRESSION, HDR_RAW_LENGTH,
+};
 use crate::crypto::{
-    build_mtls_client_config, issue_transfer_token, now_unix_secs, DeviceIdentity,
+    build_mtls_client_config, build_pairing_tls_client_config, issue_transfer_token, now_unix_secs,
+    DeviceIdentity,
 };
 use crate::error::{ApiError, CoreError, Result};
 use crate::fault::{FaultInjector, FaultPoint};
+use crate::pake::{
+    InitiatorPakeSession, PairFinishRequest, PairFinishResponse, PairPollResponse,
+    PairSessionState, PairStartRequest, PairStartResponse, TransferPreview, PAIRING_PIN_TTL_SECS,
+};
 use crate::path_safety::resolve_safe_destination;
 use crate::protocol::{
-    CancelRequest, CancelResponse, ChunkAckResponse, ChunkDigest, CompletePullRequest,
-    CompletePullResponse, ConflictPolicy, FileManifest, FinalizeRequest, FinalizeResponse,
-    HealthResponse, OffersListResponse, ProposeTransferRequest, ProposeTransferResponse, PullOffer,
+    BundleAckResponse, CancelRequest, CancelResponse, ChunkAckResponse, ChunkDigest,
+    CompletePullRequest, CompletePullResponse, ConflictPolicy, FileManifest, FinalizeRequest,
+    FinalizeResponse, HealthResponse, OffersListResponse, ProposeBatchRequest,
+    ProposeBatchResponse, ProposeTransferRequest, ProposeTransferResponse, PullOffer,
     RespondOfferRequest, RespondOfferResponse, TransferDirection, TransferStatus,
-    TransferStatusResponse, HDR_AUTH, HDR_CHUNK_SHA256, HDR_FILE_VERSION, HDR_LENGTH, HDR_OFFSET,
-    PROTOCOL_VERSION,
+    TransferStatusResponse, DEFAULT_CHUNK_SIZE, HDR_AUTH, HDR_CHUNK_SHA256, HDR_FILE_VERSION,
+    HDR_LENGTH, HDR_OFFSET, PROTOCOL_VERSION,
 };
+use crate::server::rewrite_batch_rel_path;
 use crate::storage::{
     atomic_commit_file, build_file_manifest, check_disk_space, compute_file_sha256,
     open_staging_file, read_chunk_at, sha256_bytes, staging_temp_path, write_all_at,
 };
-use crate::store::{StateStore, TransferRecord};
+use crate::store::{PairedPeer, StateStore, TransferRecord};
 use bytes::Bytes;
 use http::{HeaderMap, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -36,6 +47,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+use uuid::Uuid;
 
 /// Progress snapshot emitted during upload or pull transfers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +71,31 @@ pub struct TransferSummary {
     pub chunks_skipped_committed: u64,
     pub already_completed: bool,
     pub elapsed_ms: u128,
+    pub compression_saved_bytes: u64,
+}
+
+/// Summary of a complete multi-file / folder batch upload.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchUploadSummary {
+    pub batch_id: String,
+    pub resolved_root_folder: Option<String>,
+    pub empty_dirs_created: usize,
+    pub small_bundles_sent: usize,
+    pub large_files_sent: usize,
+    pub total_files: u64,
+    pub total_bytes: u64,
+    pub compression_saved_bytes: u64,
+    pub elapsed_ms: u128,
+}
+
+/// Completed initiator-side 6-digit PIN SPAKE2 pairing result.
+#[derive(Debug, Clone)]
+pub struct CompletedInitiatorPairing {
+    pub session_id: String,
+    pub peer_fingerprint: String,
+    pub peer_nickname: String,
+    pub session_secret: [u8; 32],
+    pub trusted_by_responder: bool,
 }
 
 /// Options controlling upload execution and testing behaviors.
@@ -72,9 +109,7 @@ pub struct UploadOptions {
     pub token_ttl_secs: i64,
     pub max_retries: u32,
     pub cancel_flag: Arc<AtomicBool>,
-    /// Optional explicit chunk order (used in tests to verify out-of-order and duplicate handling).
     pub custom_chunk_order: Option<Vec<u64>>,
-    /// Optional override token (used in security tests to test expired/invalid tokens).
     pub override_auth_token: Option<String>,
     pub progress_cb: Option<Arc<dyn Fn(TransferProgress) + Send + Sync>>,
 }
@@ -92,7 +127,166 @@ pub struct PullOptions {
     pub progress_cb: Option<Arc<dyn Fn(TransferProgress) + Send + Sync>>,
 }
 
-/// HTTPS/mTLS client for ZTransfer (`ztransfer/1`).
+/// Start an initiator-side 6-digit PIN SPAKE2 pairing request against `server_addr`.
+/// Returns `(InitiatorPakeSession, PairStartResponse, observed_server_tls_fp)`.
+pub async fn initiate_pin_pairing(
+    server_addr: SocketAddr,
+    identity: &DeviceIdentity,
+    nickname: &str,
+    preview: TransferPreview,
+    pin_override: Option<String>,
+) -> Result<(InitiatorPakeSession, PairStartResponse, String)> {
+    let session_id = Uuid::new_v4().to_string();
+    let pake = InitiatorPakeSession::start(
+        session_id.clone(),
+        identity.fingerprint.clone(),
+        pin_override,
+    )?;
+    let req_body = PairStartRequest {
+        session_id,
+        initiator_nickname: nickname.to_string(),
+        pake_msg_a_hex: pake.msg_a_hex(),
+        expires_at_unix: now_unix_secs() + PAIRING_PIN_TTL_SECS,
+        preview,
+    };
+
+    let (tls_cfg, observed_fp) = build_pairing_tls_client_config(identity)?;
+    let (status, _, body) = send_raw_with_tls(
+        server_addr,
+        &TlsConnector::from(tls_cfg),
+        Method::POST,
+        "/api/v1/pair/start",
+        json_headers(),
+        Bytes::from(serde_json::to_vec(&req_body)?),
+    )
+    .await?;
+    let resp: PairStartResponse = parse_json_or_err(status, &body)?;
+    let actual_fp = observed_fp
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| CoreError::Crypto("missing observed server TLS certificate".into()))?;
+    if actual_fp != resp.responder_fingerprint {
+        return Err(CoreError::AuthInvalidOrExpired(
+            "server certificate fingerprint mismatch on pair/start".into(),
+        ));
+    }
+    Ok((pake, resp, actual_fp))
+}
+
+/// Poll responder until user enters the 6-digit PIN (or timeout/reject/lockout),
+/// verify SPAKE2 confirmation MAC bound to the TLS certificate fingerprint, and complete pairing.
+pub async fn complete_pin_pairing(
+    server_addr: SocketAddr,
+    identity: &DeviceIdentity,
+    pake: InitiatorPakeSession,
+    expected_responder_fp: &str,
+    timeout: Duration,
+    store: &StateStore,
+    trust_long_term: bool,
+) -> Result<(ZTransferClient, CompletedInitiatorPairing)> {
+    let deadline = Instant::now() + timeout;
+    let poll_path = format!("/api/v1/pair/{}/poll", pake.session_id);
+    let finish_path = format!("/api/v1/pair/{}/finish", pake.session_id);
+
+    // Pin the exact server cert observed at pair/start so MITM cannot switch mid-pairing!
+    let pinned_cfg = build_mtls_client_config(identity, expected_responder_fp.to_string())?;
+    let connector = TlsConnector::from(pinned_cfg);
+
+    let poll_ready = loop {
+        if Instant::now() > deadline {
+            return Err(CoreError::AuthInvalidOrExpired(
+                "等待对端输入 6 位配对码超时".into(),
+            ));
+        }
+        let (status, _, body) = send_raw_with_tls(
+            server_addr,
+            &connector,
+            Method::POST,
+            &poll_path,
+            HeaderMap::new(),
+            Bytes::new(),
+        )
+        .await?;
+        let poll: PairPollResponse = parse_json_or_err(status, &body)?;
+        match poll.state {
+            PairSessionState::PinSubmitted => break poll,
+            PairSessionState::PendingUserPin => {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+            PairSessionState::Rejected => {
+                return Err(CoreError::TransferRejected("对端拒绝了配对请求".into()));
+            }
+            PairSessionState::LockedOut => {
+                return Err(CoreError::AuthInvalidOrExpired(
+                    "对端输错次数过多，配对已锁定".into(),
+                ));
+            }
+            PairSessionState::Expired => {
+                return Err(CoreError::AuthInvalidOrExpired("6 位配对码已过期".into()));
+            }
+            PairSessionState::Completed => {
+                return Err(CoreError::InvalidState("pairing already completed".into()));
+            }
+        }
+    };
+
+    let msg_b_hex = poll_ready
+        .pake_msg_b_hex
+        .ok_or_else(|| CoreError::AuthInvalidOrExpired("missing PAKE msg_b".into()))?;
+    let confirm_b_hex = poll_ready
+        .confirm_b_hex
+        .ok_or_else(|| CoreError::AuthInvalidOrExpired("missing PAKE confirm_b".into()))?;
+    let session_id = pake.session_id.clone();
+
+    let (session_secret, confirm_a_hex) = pake.finish(
+        expected_responder_fp,
+        &poll_ready.responder_fingerprint,
+        &msg_b_hex,
+        &confirm_b_hex,
+    )?;
+
+    let (status, _, body) = send_raw_with_tls(
+        server_addr,
+        &connector,
+        Method::POST,
+        &finish_path,
+        json_headers(),
+        Bytes::from(serde_json::to_vec(&PairFinishRequest { confirm_a_hex })?),
+    )
+    .await?;
+    let fin: PairFinishResponse = parse_json_or_err(status, &body)?;
+
+    store.upsert_paired_peer(&PairedPeer {
+        peer_fingerprint: expected_responder_fp.to_string(),
+        display_name: poll_ready.responder_nickname.clone(),
+        session_id: session_id.clone(),
+        session_secret,
+        paired_at: now_unix_secs(),
+        trusted: trust_long_term,
+        auto_accept: false,
+        default_save_dir: None,
+    })?;
+
+    let client = ZTransferClient::new(
+        server_addr,
+        identity.clone(),
+        expected_responder_fp.to_string(),
+        session_secret,
+    )?;
+    Ok((
+        client,
+        CompletedInitiatorPairing {
+            session_id,
+            peer_fingerprint: expected_responder_fp.to_string(),
+            peer_nickname: poll_ready.responder_nickname,
+            session_secret,
+            trusted_by_responder: fin.trusted_by_responder,
+        },
+    ))
+}
+
+/// HTTPS/mTLS client for ZTransfer (`ztransfer/1` + v0.2 extensions).
 #[derive(Clone)]
 pub struct ZTransferClient {
     server_addr: SocketAddr,
@@ -119,8 +313,6 @@ impl ZTransferClient {
         })
     }
 
-    /// Re-target the client to a new IP/port (e.g. after network switch or IP change)
-    /// while preserving verified peer identity and session secret.
     pub fn with_server_addr(&self, new_addr: SocketAddr) -> Self {
         let mut cloned = self.clone();
         cloned.server_addr = new_addr;
@@ -173,12 +365,8 @@ impl ZTransferClient {
         discard_partial: bool,
     ) -> Result<CancelResponse> {
         let token = self.make_auth_token(transfer_id, TransferDirection::Upload, 300);
-        let mut headers = HeaderMap::new();
+        let mut headers = json_headers();
         headers.insert(HDR_AUTH, token.parse().expect("valid ascii token"));
-        headers.insert(
-            http::header::CONTENT_TYPE,
-            "application/json".parse().unwrap(),
-        );
         let payload = serde_json::to_vec(&CancelRequest { discard_partial })?;
         let path = format!("/api/v1/transfers/{transfer_id}/cancel");
         let (status, _, body) = self
@@ -187,7 +375,6 @@ impl ZTransferClient {
         parse_json_or_err(status, &body)
     }
 
-    /// Raw single-chunk PUT helper (useful for protocol-level negative tests).
     #[allow(clippy::too_many_arguments)]
     pub async fn put_chunk_raw(
         &self,
@@ -195,6 +382,35 @@ impl ZTransferClient {
         chunk_index: u64,
         offset: u64,
         declared_length: u32,
+        chunk_sha256: &str,
+        file_version_hash: &str,
+        auth_token: &str,
+        data: Bytes,
+    ) -> Result<ChunkAckResponse> {
+        self.put_chunk_encoded(
+            transfer_id,
+            chunk_index,
+            offset,
+            declared_length,
+            declared_length,
+            CompressionAlgo::None,
+            chunk_sha256,
+            file_version_hash,
+            auth_token,
+            data,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn put_chunk_encoded(
+        &self,
+        transfer_id: &str,
+        chunk_index: u64,
+        offset: u64,
+        wire_length: u32,
+        raw_length: u32,
+        compression: CompressionAlgo,
         chunk_sha256: &str,
         file_version_hash: &str,
         auth_token: &str,
@@ -208,7 +424,9 @@ impl ZTransferClient {
                 .map_err(|_| CoreError::AuthInvalidOrExpired("bad header".into()))?,
         );
         headers.insert(HDR_OFFSET, offset.to_string().parse().unwrap());
-        headers.insert(HDR_LENGTH, declared_length.to_string().parse().unwrap());
+        headers.insert(HDR_LENGTH, wire_length.to_string().parse().unwrap());
+        headers.insert(HDR_RAW_LENGTH, raw_length.to_string().parse().unwrap());
+        headers.insert(HDR_COMPRESSION, compression.as_str().parse().unwrap());
         headers.insert(HDR_CHUNK_SHA256, chunk_sha256.parse().unwrap());
         headers.insert(HDR_FILE_VERSION, file_version_hash.parse().unwrap());
         let path = format!("/api/v1/transfers/{transfer_id}/chunks/{chunk_index}");
@@ -216,8 +434,8 @@ impl ZTransferClient {
         parse_json_or_err(status, &body)
     }
 
-    /// Execute a full or resumed Upload (Client -> Server) with source-version verification,
-    /// chunk-level SHA-256, exponential backoff retry, and lost-receipt recovery.
+    /// Execute a full or resumed Upload (Client -> Server) with 3-tier adaptive Zstd compression,
+    /// source-version verification, chunk-level SHA-256, retry backoff, and lost-receipt recovery.
     pub async fn upload_file(&self, opts: UploadOptions) -> Result<TransferSummary> {
         let started = Instant::now();
         let src_path = opts.source_path.clone();
@@ -256,16 +474,12 @@ impl ZTransferClient {
             manifest: manifest.clone(),
             conflict_policy: opts.conflict_policy,
         };
-        let mut headers = HeaderMap::new();
+        let mut headers = json_headers();
         headers.insert(
             HDR_AUTH,
             auth_token
                 .parse()
                 .map_err(|_| CoreError::AuthInvalidOrExpired("invalid token header".into()))?,
-        );
-        headers.insert(
-            http::header::CONTENT_TYPE,
-            "application/json".parse().unwrap(),
         );
 
         let (status, _, body) = self
@@ -286,7 +500,6 @@ impl ZTransferClient {
             ));
         }
 
-        // Lost-receipt recovery: server already completed this transfer!
         if propose_resp.status == TransferStatus::Completed {
             let final_sha = propose_resp.final_sha256.unwrap_or_default();
             if final_sha != full_sha256 {
@@ -304,10 +517,10 @@ impl ZTransferClient {
                 chunks_skipped_committed: manifest.total_chunks,
                 already_completed: true,
                 elapsed_ms: started.elapsed().as_millis(),
+                compression_saved_bytes: 0,
             });
         }
 
-        // Verify previously committed sample chunks still match the local source file!
         verify_sample_chunks_against_source(
             &opts.source_path,
             &manifest,
@@ -325,8 +538,10 @@ impl ZTransferClient {
                 .collect(),
         };
 
+        let mut compressor = AdaptiveCompressor::for_path(&opts.relative_path);
         let mut chunks_transferred: u64 = 0;
         let mut session_bytes: u64 = 0;
+        let mut observed_net_bps: Option<f64> = None;
 
         for chunk_index in plan {
             if opts.cancel_flag.load(Ordering::SeqCst) {
@@ -334,7 +549,6 @@ impl ZTransferClient {
                 return Err(CoreError::Cancelled);
             }
 
-            // Re-verify source file hasn't mutated mid-transfer.
             let check_path = opts.source_path.clone();
             let check_rel = opts.relative_path.clone();
             let c_size = manifest.chunk_size;
@@ -351,13 +565,28 @@ impl ZTransferClient {
 
             let (offset, len) = manifest.chunk_bounds(chunk_index)?;
             let src_for_chunk = opts.source_path.clone();
-            let data = tokio::task::spawn_blocking(move || {
+            let raw_data = tokio::task::spawn_blocking(move || {
                 read_chunk_at(&src_for_chunk, offset, len as usize)
             })
             .await
             .map_err(|e| CoreError::Transport(format!("chunk read task failed: {e}")))??;
-            let chunk_sha = sha256_bytes(&data);
+            let chunk_sha = sha256_bytes(&raw_data);
 
+            // Adaptive Zstd compression on blocking thread so UI/async executor never stalls.
+            let mut comp_clone = compressor.clone();
+            let net_hint = observed_net_bps;
+            let (updated_comp, encoded) = tokio::task::spawn_blocking(move || {
+                let enc = comp_clone.encode(&raw_data, net_hint);
+                (comp_clone, enc)
+            })
+            .await
+            .map_err(|e| CoreError::Transport(format!("compression task failed: {e}")))?;
+            compressor = updated_comp;
+
+            let wire_len = encoded.wire_bytes.len() as u32;
+            let wire_payload = Bytes::from(encoded.wire_bytes);
+
+            let send_started = Instant::now();
             let mut attempt = 0u32;
             let ack = loop {
                 let token = opts.override_auth_token.clone().unwrap_or_else(|| {
@@ -368,15 +597,17 @@ impl ZTransferClient {
                     )
                 });
                 match self
-                    .put_chunk_raw(
+                    .put_chunk_encoded(
                         &opts.transfer_id,
                         chunk_index,
                         offset,
+                        wire_len,
                         len,
+                        encoded.algo,
                         &chunk_sha,
                         &manifest.file_version_hash,
                         &token,
-                        Bytes::from(data.clone()),
+                        wire_payload.clone(),
                     )
                     .await
                 {
@@ -389,6 +620,8 @@ impl ZTransferClient {
                     Err(err) => return Err(err),
                 }
             };
+            let send_secs = send_started.elapsed().as_secs_f64().max(1e-4);
+            observed_net_bps = Some(f64::from(wire_len) / send_secs);
 
             chunks_transferred += 1;
             session_bytes += u64::from(len);
@@ -412,7 +645,6 @@ impl ZTransferClient {
             }
         }
 
-        // Finalize transfer; if ACK is lost over transport, query /status to avoid duplicate work.
         let token = opts.override_auth_token.clone().unwrap_or_else(|| {
             self.make_auth_token(
                 &opts.transfer_id,
@@ -420,12 +652,8 @@ impl ZTransferClient {
                 opts.token_ttl_secs,
             )
         });
-        let mut fin_headers = HeaderMap::new();
+        let mut fin_headers = json_headers();
         fin_headers.insert(HDR_AUTH, token.parse().unwrap());
-        fin_headers.insert(
-            http::header::CONTENT_TYPE,
-            "application/json".parse().unwrap(),
-        );
         let fin_req = FinalizeRequest {
             expected_size_bytes: manifest.size_bytes,
             expected_file_sha256: full_sha256.clone(),
@@ -443,7 +671,6 @@ impl ZTransferClient {
         {
             Ok((status, _, body)) => parse_json_or_err(status, &body)?,
             Err(err) => {
-                // Attempt lost-receipt status recovery if server is reachable.
                 if let Ok(st) = self.get_status(&opts.transfer_id).await {
                     if st.status == TransferStatus::Completed {
                         let final_sha = st.final_sha256.unwrap_or_default();
@@ -478,10 +705,166 @@ impl ZTransferClient {
             chunks_skipped_committed: skipped,
             already_completed: fin_resp.already_completed,
             elapsed_ms: started.elapsed().as_millis(),
+            compression_saved_bytes: compressor.saved_bytes(),
         })
     }
 
-    /// List outgoing Pull offers from the server authorized for this client.
+    /// Upload a mixed set of files and/or folders, preserving directory trees & empty folders,
+    /// batching small files (< 1 MiB) with adaptive Zstd compression, and chunking large files.
+    pub async fn upload_paths(
+        &self,
+        batch_id: String,
+        inputs: &[PathBuf],
+        chunk_size: u32,
+        conflict_policy: ConflictPolicy,
+        cancel_flag: Arc<AtomicBool>,
+        progress_cb: Option<Arc<dyn Fn(TransferProgress) + Send + Sync>>,
+    ) -> Result<BatchUploadSummary> {
+        let started = Instant::now();
+        let inputs_owned = inputs.to_vec();
+        let scanned = tokio::task::spawn_blocking(move || scan_transfer_inputs(&inputs_owned))
+            .await
+            .map_err(|e| CoreError::Transport(format!("folder scan failed: {e}")))??;
+
+        let token = self.make_auth_token(&batch_id, TransferDirection::Upload, 3600);
+        let mut prop_headers = json_headers();
+        prop_headers.insert(HDR_AUTH, token.parse().unwrap());
+        let prop_req = ProposeBatchRequest {
+            protocol_version: PROTOCOL_VERSION,
+            batch_id: batch_id.clone(),
+            top_level_folder: scanned.top_level_folder.clone(),
+            empty_dirs: scanned.empty_dirs.clone(),
+            total_files: scanned.total_files,
+            total_bytes: scanned.total_bytes,
+            total_bundles: scanned.small_file_bundles.len() as u64,
+            conflict_policy,
+        };
+        let (status, _, body) = self
+            .send_raw(
+                Method::POST,
+                "/api/v1/batches/propose",
+                prop_headers,
+                Bytes::from(serde_json::to_vec(&prop_req)?),
+            )
+            .await?;
+        let prop_resp: ProposeBatchResponse = parse_json_or_err(status, &body)?;
+        if !prop_resp.accepted {
+            return Err(CoreError::TransferRejected(
+                prop_resp
+                    .reason
+                    .unwrap_or_else(|| "receiver declined folder transfer".into()),
+            ));
+        }
+
+        let committed_bundles: HashSet<u64> = prop_resp.committed_bundles.into_iter().collect();
+        let mut total_saved_bytes: u64 = 0;
+        let mut committed_total_bytes: u64 = 0;
+        let mut small_bundles_sent: usize = 0;
+
+        // 1) Stream all Tier-3 small-file bundles with adaptive Zstd compression.
+        for (idx, bundle_files) in scanned.small_file_bundles.iter().enumerate() {
+            if cancel_flag.load(Ordering::SeqCst) {
+                return Err(CoreError::Cancelled);
+            }
+            let bundle_idx = idx as u64;
+            let bundle_raw_sum: u64 = bundle_files.iter().map(|f| f.size_bytes).sum();
+            if committed_bundles.contains(&bundle_idx) {
+                committed_total_bytes += bundle_raw_sum;
+                continue;
+            }
+            let files_clone = bundle_files.clone();
+            let (raw_sha, encoded, saved) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let raw = pack_small_file_bundle(&files_clone)?;
+                let sha = sha256_bytes(&raw);
+                let mut comp = AdaptiveCompressor::for_bundle();
+                let enc = comp.encode(&raw, None);
+                let saved = comp.saved_bytes();
+                Ok((sha, enc, saved))
+            })
+            .await
+            .map_err(|e| CoreError::Transport(format!("bundle pack task failed: {e}")))??;
+
+            let mut hdrs = HeaderMap::new();
+            let tok = self.make_auth_token(&batch_id, TransferDirection::Upload, 600);
+            hdrs.insert(HDR_AUTH, tok.parse().unwrap());
+            hdrs.insert(HDR_RAW_LENGTH, encoded.raw_len.to_string().parse().unwrap());
+            hdrs.insert(HDR_COMPRESSION, encoded.algo.as_str().parse().unwrap());
+            hdrs.insert(HDR_CHUNK_SHA256, raw_sha.parse().unwrap());
+
+            let path = format!("/api/v1/batches/{batch_id}/bundles/{bundle_idx}");
+            let (st, _, b) = self
+                .send_raw(Method::PUT, &path, hdrs, Bytes::from(encoded.wire_bytes))
+                .await?;
+            let _ack: BundleAckResponse = parse_json_or_err(st, &b)?;
+
+            small_bundles_sent += 1;
+            total_saved_bytes += saved;
+            committed_total_bytes += bundle_raw_sum;
+
+            if let Some(cb) = &progress_cb {
+                let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                let bps = committed_total_bytes as f64 / elapsed;
+                let rem = scanned.total_bytes.saturating_sub(committed_total_bytes);
+                cb(TransferProgress {
+                    transfer_id: batch_id.clone(),
+                    committed_bytes: committed_total_bytes,
+                    total_bytes: scanned.total_bytes,
+                    bytes_per_sec: bps,
+                    eta_seconds: if bps > 1.0 {
+                        Some(rem as f64 / bps)
+                    } else {
+                        None
+                    },
+                });
+            }
+        }
+
+        // 2) Upload every large file (>= 1 MiB) independently with 8 MiB chunking & resume.
+        let mut large_files_sent: usize = 0;
+        let eff_chunk = if chunk_size == 0 {
+            DEFAULT_CHUNK_SIZE
+        } else {
+            chunk_size
+        };
+        for (i, lf) in scanned.large_files.iter().enumerate() {
+            let mapped_rel = rewrite_batch_rel_path(
+                &lf.relative_path,
+                scanned.top_level_folder.as_deref(),
+                prop_resp.resolved_root_folder.as_deref(),
+            );
+            let file_tid = format!("{batch_id}-f{i}");
+            let summary = self
+                .upload_file(UploadOptions {
+                    transfer_id: file_tid,
+                    source_path: lf.source_path.clone(),
+                    relative_path: mapped_rel,
+                    chunk_size: eff_chunk,
+                    conflict_policy,
+                    token_ttl_secs: 600,
+                    max_retries: 3,
+                    cancel_flag: cancel_flag.clone(),
+                    custom_chunk_order: None,
+                    override_auth_token: None,
+                    progress_cb: progress_cb.clone(),
+                })
+                .await?;
+            total_saved_bytes += summary.compression_saved_bytes;
+            large_files_sent += 1;
+        }
+
+        Ok(BatchUploadSummary {
+            batch_id,
+            resolved_root_folder: prop_resp.resolved_root_folder,
+            empty_dirs_created: prop_resp.empty_dirs_created,
+            small_bundles_sent,
+            large_files_sent,
+            total_files: scanned.total_files,
+            total_bytes: scanned.total_bytes,
+            compression_saved_bytes: total_saved_bytes,
+            elapsed_ms: started.elapsed().as_millis(),
+        })
+    }
+
     pub async fn list_offers(&self) -> Result<Vec<PullOffer>> {
         let (status, _, body) = self
             .send_raw(
@@ -502,12 +885,8 @@ impl ZTransferClient {
         reason: Option<String>,
     ) -> Result<RespondOfferResponse> {
         let token = self.make_auth_token(transfer_id, TransferDirection::Pull, 300);
-        let mut headers = HeaderMap::new();
+        let mut headers = json_headers();
         headers.insert(HDR_AUTH, token.parse().unwrap());
-        headers.insert(
-            http::header::CONTENT_TYPE,
-            "application/json".parse().unwrap(),
-        );
         let path = format!("/api/v1/offers/{transfer_id}/respond");
         let (status, _, body) = self
             .send_raw(
@@ -523,7 +902,6 @@ impl ZTransferClient {
         parse_json_or_err(status, &body)
     }
 
-    /// Pull (Server/PC -> Client/Phone) with full local SQLite crash-safe resume!
     pub async fn pull_file(
         &self,
         local_store: &StateStore,
@@ -537,7 +915,6 @@ impl ZTransferClient {
             .ok_or_else(|| CoreError::TransferNotFound(opts.transfer_id.clone()))?;
         offer.manifest.validate()?;
 
-        // Check local SQLite state for resume or already-completed recovery.
         let record = match local_store.get_transfer(&opts.transfer_id)? {
             Some(existing) => {
                 if existing.status == TransferStatus::Completed {
@@ -559,6 +936,7 @@ impl ZTransferClient {
                         chunks_skipped_committed: existing.manifest.total_chunks,
                         already_completed: true,
                         elapsed_ms: started.elapsed().as_millis(),
+                        compression_saved_bytes: 0,
                     });
                 }
                 if existing.manifest.file_version_hash != offer.manifest.file_version_hash {
@@ -739,7 +1117,6 @@ impl ZTransferClient {
             }
         }
 
-        // Verify full temp file SHA-256 and atomically commit locally.
         let tp_hash = temp_path.clone();
         let (actual_size, actual_sha) =
             tokio::task::spawn_blocking(move || compute_file_sha256(&tp_hash))
@@ -792,6 +1169,7 @@ impl ZTransferClient {
             chunks_skipped_committed: skipped,
             already_completed: false,
             elapsed_ms: started.elapsed().as_millis(),
+            compression_saved_bytes: 0,
         })
     }
 
@@ -802,12 +1180,8 @@ impl ZTransferClient {
         bytes_verified: u64,
     ) -> Result<CompletePullResponse> {
         let token = self.make_auth_token(transfer_id, TransferDirection::Pull, 300);
-        let mut headers = HeaderMap::new();
+        let mut headers = json_headers();
         headers.insert(HDR_AUTH, token.parse().unwrap());
-        headers.insert(
-            http::header::CONTENT_TYPE,
-            "application/json".parse().unwrap(),
-        );
         let path = format!("/api/v1/offers/{transfer_id}/complete");
         let (status, _, body) = self
             .send_raw(
@@ -830,50 +1204,77 @@ impl ZTransferClient {
         headers: HeaderMap,
         body: Bytes,
     ) -> Result<(StatusCode, HeaderMap, Bytes)> {
-        let tcp = TcpStream::connect(self.server_addr)
-            .await
-            .map_err(|e| CoreError::Transport(format!("connect {}: {e}", self.server_addr)))?;
-        let server_name = ServerName::try_from("ztransfer.local")
-            .map_err(|e| CoreError::Crypto(format!("invalid server name: {e}")))?;
-        let tls = self
-            .tls_connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|e| CoreError::Crypto(format!("mTLS handshake failed: {e}")))?;
-
-        let io = TokioIo::new(tls);
-        let (mut sender, conn) = http1::handshake(io)
-            .await
-            .map_err(|e| CoreError::Transport(format!("HTTP/1.1 handshake failed: {e}")))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-
-        let mut req_builder = Request::builder()
-            .method(method)
-            .uri(path)
-            .header(http::header::HOST, "ztransfer.local");
-        for (k, v) in &headers {
-            req_builder = req_builder.header(k, v);
-        }
-        let req = req_builder
-            .body(Full::new(body))
-            .map_err(|e| CoreError::Transport(format!("request build error: {e}")))?;
-
-        let resp = sender
-            .send_request(req)
-            .await
-            .map_err(|e| CoreError::Transport(format!("request failed: {e}")))?;
-        let status = resp.status();
-        let resp_headers = resp.headers().clone();
-        let resp_body = resp
-            .into_body()
-            .collect()
-            .await
-            .map_err(|e| CoreError::Transport(format!("response body read failed: {e}")))?
-            .to_bytes();
-        Ok((status, resp_headers, resp_body))
+        send_raw_with_tls(
+            self.server_addr,
+            &self.tls_connector,
+            method,
+            path,
+            headers,
+            body,
+        )
+        .await
     }
+}
+
+async fn send_raw_with_tls(
+    server_addr: SocketAddr,
+    tls_connector: &TlsConnector,
+    method: Method,
+    path: &str,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, HeaderMap, Bytes)> {
+    let tcp = TcpStream::connect(server_addr)
+        .await
+        .map_err(|e| CoreError::Transport(format!("connect {server_addr}: {e}")))?;
+    let server_name = ServerName::try_from("ztransfer.local")
+        .map_err(|e| CoreError::Crypto(format!("invalid server name: {e}")))?;
+    let tls = tls_connector
+        .connect(server_name, tcp)
+        .await
+        .map_err(|e| CoreError::Crypto(format!("mTLS handshake failed: {e}")))?;
+
+    let io = TokioIo::new(tls);
+    let (mut sender, conn) = http1::handshake(io)
+        .await
+        .map_err(|e| CoreError::Transport(format!("HTTP/1.1 handshake failed: {e}")))?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let mut req_builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(http::header::HOST, "ztransfer.local");
+    for (k, v) in &headers {
+        req_builder = req_builder.header(k, v);
+    }
+    let req = req_builder
+        .body(Full::new(body))
+        .map_err(|e| CoreError::Transport(format!("request build error: {e}")))?;
+
+    let resp = sender
+        .send_request(req)
+        .await
+        .map_err(|e| CoreError::Transport(format!("request failed: {e}")))?;
+    let status = resp.status();
+    let resp_headers = resp.headers().clone();
+    let resp_body = resp
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| CoreError::Transport(format!("response body read failed: {e}")))?
+        .to_bytes();
+    Ok((status, resp_headers, resp_body))
+}
+
+fn json_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        "application/json".parse().unwrap(),
+    );
+    headers
 }
 
 async fn verify_sample_chunks_against_source(

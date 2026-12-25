@@ -3,10 +3,14 @@
 
 pub mod ble;
 pub mod client;
+pub mod compression;
 pub mod crypto;
+pub mod discovery;
+pub mod engine;
 pub mod error;
 pub mod fault;
 pub mod network;
+pub mod pake;
 pub mod path_safety;
 pub mod protocol;
 pub mod server;

@@ -19,6 +19,7 @@
         "label": "$string:EntryAbility_label",
         "startWindowIcon": "$media:startIcon",
         "startWindowBackground": "$color:start_window_background",
+        "launchType": "singleton",
         "exported": true,
         "skills": [
           {
@@ -27,6 +28,33 @@
             ],
             "actions": [
               "action.system.home"
+            ]
+          },
+          {
+            "actions": [
+              "ohos.want.action.sendData"
+            ],
+            "uris": [
+              {
+                "scheme": "file",
+                "utd": "general.object",
+                "maxFileSupported": 50
+              },
+              {
+                "scheme": "file",
+                "utd": "general.media",
+                "maxFileSupported": 50
+              },
+              {
+                "scheme": "file",
+                "utd": "general.image",
+                "maxFileSupported": 50
+              },
+              {
+                "scheme": "file",
+                "utd": "general.video",
+                "maxFileSupported": 50
+              }
             ]
           }
         ]
