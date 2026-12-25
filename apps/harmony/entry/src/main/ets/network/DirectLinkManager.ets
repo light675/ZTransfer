@@ -2,17 +2,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * HarmonyOS NEXT router-less Direct-Link Manager (v0.3.1):
- * - Zero-connect discovery via compact <=22-byte BLE ManufacturerData beacon (Company ID 0x5A54)
- *   fitting inside a 31-byte legacy BLE ADV packet (fast <200ms discovery with Windows 11!).
- * - Properly configured BLE GATT Server (`properties` + `permissions` + CCCD `0x2902` descriptor)
- *   and real `BLEConnectionStateChange` await before GATT handshake writes.
- * - Initiator-as-Hub (`wifiManager.createGroup`) + automatic Role-Swap (`addCandidateConfig`).
- * - Live BLE diagnostic status surfaced directly in UI (never silently swallows errors).
+ * HarmonyOS NEXT router-less Direct-Link Manager (v0.3.2):
+ * - Uses 16-bit Bluetooth Base Service UUID `0xFE74` (`0000fe74-0000-1000-8000-00805f9b34fb`)
+ *   so Windows 11's connectable `GattServiceProvider` fits both Service UUID + 22-byte
+ *   `ServiceData` beacon into a single 31-byte legacy BLE ADV packet.
+ * - Scans with explicit non-empty `ScanFilter`s (`serviceUuid: 0xFE74` + `manufactureId: 0x5A54`)
+ *   and decodes BOTH AD type `0x16` (16-bit Service Data from Win11) and `0xFF` (0x5A54 Mfr Data).
+ * - Handles `descriptorRead` + `descriptorWrite` (CCCD `0x2902`) on `GattServer` so Windows 11
+ *   notification subscription succeeds immediately without timing out.
+ * - Uses 20-byte ATT-minimum-safe GATT framing so writes/notifications never fail on 23-byte MTU.
+ * - Appends developer trace logs to `${filesDir}/ztransfer-debug.log`.
  */
 
 import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit';
 import { ble, constant, wifiManager } from '@kit.ConnectivityKit';
+import { fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import {
   BleDiscoveredPeer,
@@ -22,11 +26,14 @@ import {
   VisibilityMode
 } from './NativeBridge';
 
-export const ZTRANSFER_BLE_SERVICE_UUID = '7a540001-5a54-4652-8000-00805f9b34fb';
+export const ZTRANSFER_BLE_SERVICE_UUID = '0000fe74-0000-1000-8000-00805f9b34fb';
 export const ZTRANSFER_BLE_PAIRING_CHAR_UUID = '7a540002-5a54-4652-8000-00805f9b34fb';
 export const ZTRANSFER_BLE_INFO_CHAR_UUID = '7a540003-5a54-4652-8000-00805f9b34fb';
 export const BLE_CCCD_UUID = '00002902-0000-1000-8000-00805f9b34fb';
 export const ZTRANSFER_BLE_MFR_COMPANY_ID = 0x5A54;
+const ZTRANSFER_BLE_SERVICE_UUID_16_LO = 0x74;
+const ZTRANSFER_BLE_SERVICE_UUID_16_HI = 0xFE;
+const SAFE_GATT_CHUNK_BYTES = 20;
 
 export interface ActiveDirectNetworkStatus {
   active: boolean;
@@ -121,13 +128,14 @@ function bytesToHex(bytes: Uint8Array): string {
 }
 
 /**
- * Parse raw BLE AD structures from `ScanResult.data` looking for Manufacturer Specific Data (0xFF)
- * matching Company ID `0x5A54` (little-endian `0x54, 0x5A`).
+ * Parse raw BLE AD structures from `ScanResult.data` looking for:
+ * - AD Type `0x16` (16-bit Service Data) with UUID `0xFE74` (Windows 11 connectable GattServiceProvider)
+ * - AD Type `0xFF` (Manufacturer Specific Data) with Company ID `0x5A54` (HarmonyOS peer)
  */
-function extractMfrPayloadHex(advRaw: ArrayBuffer, companyId: number): string | undefined {
+function extractZTransferBeaconHex(advRaw: ArrayBuffer): string | undefined {
   const bytes = new Uint8Array(advRaw);
-  const wantLo = companyId & 0xFF;
-  const wantHi = (companyId >> 8) & 0xFF;
+  const wantMfrLo = ZTRANSFER_BLE_MFR_COMPANY_ID & 0xFF;
+  const wantMfrHi = (ZTRANSFER_BLE_MFR_COMPANY_ID >> 8) & 0xFF;
   let i = 0;
   while (i < bytes.byteLength) {
     const fieldLen = bytes[i];
@@ -135,10 +143,17 @@ function extractMfrPayloadHex(advRaw: ArrayBuffer, companyId: number): string | 
       break;
     }
     const adType = bytes[i + 1];
-    if (adType === 0xFF && fieldLen >= 4) {
+    if (adType === 0x16 && fieldLen >= 4) {
+      const uuidLo = bytes[i + 2];
+      const uuidHi = bytes[i + 3];
+      if (uuidLo === ZTRANSFER_BLE_SERVICE_UUID_16_LO && uuidHi === ZTRANSFER_BLE_SERVICE_UUID_16_HI) {
+        const payload = bytes.slice(i + 4, i + 1 + fieldLen);
+        return bytesToHex(payload);
+      }
+    } else if (adType === 0xFF && fieldLen >= 4) {
       const cidLo = bytes[i + 2];
       const cidHi = bytes[i + 3];
-      if (cidLo === wantLo && cidHi === wantHi) {
+      if (cidLo === wantMfrLo && cidHi === wantMfrHi) {
         const payload = bytes.slice(i + 4, i + 1 + fieldLen);
         return bytesToHex(payload);
       }
@@ -154,6 +169,7 @@ export class DirectLinkManager {
   private isAdvertising: boolean = false;
   private isScanning: boolean = false;
   private currentVisibility: VisibilityMode = 'everyone';
+  private logPath: string = '';
   private inboundBuffers: Map<string, GattFrameBuffer> = new Map<string, GattFrameBuffer>();
   private sessionDeviceMap: Map<string, string> = new Map<string, string>();
   private lastIngestMs: Map<string, number> = new Map<string, number>();
@@ -161,7 +177,7 @@ export class DirectLinkManager {
   private ztBleAdvSeen: number = 0;
   private activeCandidateNetId: number = -1;
   private hostingP2pGroup: boolean = false;
-  private onStatusChange: (status: ActiveDirectNetworkStatus, toast?: string) => void;
+  private onStatusChange: (status: ActiveDirectNetworkStatus, toast?: string, refreshNow?: boolean) => void;
   private status: ActiveDirectNetworkStatus = {
     active: false,
     role: 'none',
@@ -173,7 +189,7 @@ export class DirectLinkManager {
 
   constructor(
     bridge: NativeZTransferBridge,
-    onStatusChange: (status: ActiveDirectNetworkStatus, toast?: string) => void
+    onStatusChange: (status: ActiveDirectNetworkStatus, toast?: string, refreshNow?: boolean) => void
   ) {
     this.bridge = bridge;
     this.onStatusChange = onStatusChange;
@@ -183,9 +199,26 @@ export class DirectLinkManager {
     return this.status;
   }
 
-  private emitStatus(next: ActiveDirectNetworkStatus, toast?: string): void {
+  private debugLog(msg: string): void {
+    if (!this.logPath) {
+      return;
+    }
+    try {
+      const line = `[${new Date().toISOString()}] [BLE-HM] ${msg}\n`;
+      const f = fs.openSync(
+        this.logPath,
+        fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.APPEND
+      );
+      fs.writeSync(f.fd, line);
+      fs.closeSync(f);
+    } catch {
+      // Non-fatal debug logging error
+    }
+  }
+
+  private emitStatus(next: ActiveDirectNetworkStatus, toast?: string, refreshNow?: boolean): void {
     this.status = next;
-    this.onStatusChange(next, toast);
+    this.onStatusChange(next, toast, refreshNow);
   }
 
   private updateDiag(diag: string): void {
@@ -201,45 +234,55 @@ export class DirectLinkManager {
 
   private refreshDiagSummary(extraErr?: string): void {
     const parts: string[] = [];
-    parts.push(this.isAdvertising ? '广播中(0x5A54)' : '未广播');
-    parts.push(this.isScanning ? `扫描中(周围${this.totalBleAdvSeen}包/ZT:${this.ztBleAdvSeen})` : '未扫描');
+    parts.push(this.isAdvertising ? '广播中(0xFE74)' : '未广播');
+    parts.push(this.isScanning ? `扫描中(收到${this.totalBleAdvSeen}包/ZT:${this.ztBleAdvSeen})` : '未扫描');
     if (extraErr && extraErr.length > 0) {
       parts.push(extraErr);
     }
     this.updateDiag(parts.join(' · '));
   }
 
-  /**
-   * Request runtime Bluetooth permission, then start BLE GATT server, 0x5A54 advertising, and scanning.
-   */
   async start(context: common.UIAbilityContext, visibility: VisibilityMode): Promise<boolean> {
     this.currentVisibility = visibility;
+    if (context.filesDir) {
+      this.logPath = `${context.filesDir}/ztransfer-debug.log`;
+    }
+    this.debugLog(`start() visibility=${visibility}`);
+
     try {
       const atManager = abilityAccessCtrl.createAtManager();
       const perms: Permissions[] = ['ohos.permission.ACCESS_BLUETOOTH'];
       const grant = await atManager.requestPermissionsFromUser(context, perms);
       if (grant && grant.authResults && grant.authResults.length > 0 && grant.authResults[0] !== 0) {
+        this.debugLog('ACCESS_BLUETOOTH denied by user');
         this.updateDiag('未授予蓝牙权限（请在系统设置开启 ZTransfer 蓝牙权限）');
         return false;
       }
     } catch (err) {
+      this.debugLog(`permission error: ${String(err)}`);
       this.updateDiag(`蓝牙权限申请异常：${String(err)}`);
     }
 
     const errors: string[] = [];
     try {
       this.setupGattServer();
+      this.debugLog('GattServer initialized');
     } catch (err) {
+      this.debugLog(`GattServer error: ${String(err)}`);
       errors.push(`GATT:${String(err)}`);
     }
     try {
       this.restartAdvertising(visibility);
+      this.debugLog('BLE advertising started');
     } catch (err) {
+      this.debugLog(`BLE adv error: ${String(err)}`);
       errors.push(`ADV:${String(err)}`);
     }
     try {
       this.startScan();
+      this.debugLog('BLE scan started');
     } catch (err) {
+      this.debugLog(`BLE scan error: ${String(err)}`);
       errors.push(`SCAN:${String(err)}`);
     }
 
@@ -267,6 +310,7 @@ export class DirectLinkManager {
       this.restartAdvertising(mode);
       this.refreshDiagSummary();
     } catch (err) {
+      this.debugLog(`restartAdvertising failed: ${String(err)}`);
       this.refreshDiagSummary(`广播更新失败:${String(err)}`);
     }
   }
@@ -368,7 +412,43 @@ export class DirectLinkManager {
     };
     server.addService(svc);
 
+    // Respond immediately to CCCD descriptor reads/writes so Windows Notify subscription succeeds!
+    server.on('descriptorRead', (req: ble.DescriptorReadRequest) => {
+      this.debugLog(`descriptorRead dev=${req.deviceId} uuid=${req.descriptorUuid}`);
+      const rsp: ble.ServerResponse = {
+        deviceId: req.deviceId,
+        transId: req.transId,
+        status: 0,
+        offset: req.offset,
+        value: new Uint8Array([0x01, 0x00]).buffer
+      };
+      try {
+        server.sendResponse(rsp);
+      } catch {
+        // Ignore
+      }
+    });
+
+    server.on('descriptorWrite', (req: ble.DescriptorWriteRequest) => {
+      this.debugLog(`descriptorWrite dev=${req.deviceId} uuid=${req.descriptorUuid} needRsp=${req.needRsp}`);
+      if (req.needRsp) {
+        const ack: ble.ServerResponse = {
+          deviceId: req.deviceId,
+          transId: req.transId,
+          status: 0,
+          offset: req.offset,
+          value: req.value
+        };
+        try {
+          server.sendResponse(ack);
+        } catch {
+          // Ignore
+        }
+      }
+    });
+
     server.on('characteristicRead', (req: ble.CharacteristicReadRequest) => {
+      this.debugLog(`characteristicRead dev=${req.deviceId} uuid=${req.characteristicUuid}`);
       let body = '{}';
       if (req.characteristicUuid.toLowerCase() === ZTRANSFER_BLE_INFO_CHAR_UUID) {
         try {
@@ -393,6 +473,9 @@ export class DirectLinkManager {
     });
 
     server.on('characteristicWrite', (req: ble.CharacteristicWriteRequest) => {
+      this.debugLog(
+        `characteristicWrite dev=${req.deviceId} uuid=${req.characteristicUuid} bytes=${req.value.byteLength} needRsp=${req.needRsp}`
+      );
       if (req.needRsp) {
         const ack: ble.ServerResponse = {
           deviceId: req.deviceId,
@@ -417,6 +500,7 @@ export class DirectLinkManager {
       }
       const completeJson = buf.push(new Uint8Array(req.value));
       if (completeJson) {
+        this.debugLog(`assembled complete BLE JSON (${completeJson.length} chars) from ${req.deviceId}`);
         this.handleInboundBlePacket(req.deviceId, completeJson);
       }
     });
@@ -437,8 +521,8 @@ export class DirectLinkManager {
         if (!r.deviceId || !r.data) {
           continue;
         }
-        const mfrHex = extractMfrPayloadHex(r.data, ZTRANSFER_BLE_MFR_COMPANY_ID);
-        if (!mfrHex) {
+        const beaconHex = extractZTransferBeaconHex(r.data);
+        if (!beaconHex) {
           continue;
         }
         this.ztBleAdvSeen += 1;
@@ -448,13 +532,16 @@ export class DirectLinkManager {
         }
         this.lastIngestMs.set(r.deviceId, nowMs);
         try {
-          this.bridge.bleIngestMfrBeacon(mfrHex, r.deviceId, r.rssi);
-          changed = true;
-        } catch {
-          // Ignore malformed third-party packet
+          const peer = this.bridge.bleIngestMfrBeacon(beaconHex, r.deviceId, r.rssi);
+          if (peer) {
+            this.debugLog(`discovered BLE peer nick=${peer.nickname} addr=${r.deviceId} rssi=${r.rssi}`);
+            changed = true;
+          }
+        } catch (err) {
+          this.debugLog(`ingest beacon err: ${String(err)}`);
         }
       }
-      if (changed || this.totalBleAdvSeen <= 5 || this.totalBleAdvSeen % 20 === 0) {
+      if (changed || this.totalBleAdvSeen <= 5 || this.totalBleAdvSeen % 15 === 0) {
         this.refreshDiagSummary();
       }
     });
@@ -463,7 +550,19 @@ export class DirectLinkManager {
       interval: 0,
       dutyMode: ble.ScanDuty.SCAN_MODE_LOW_LATENCY
     };
-    ble.startBLEScan([], scanOpts);
+    const svcFilter: ble.ScanFilter = {
+      serviceUuid: ZTRANSFER_BLE_SERVICE_UUID
+    };
+    const mfrFilter: ble.ScanFilter = {
+      manufactureId: ZTRANSFER_BLE_MFR_COMPANY_ID
+    };
+    try {
+      ble.startBLEScan([svcFilter, mfrFilter], scanOpts);
+      this.debugLog('startBLEScan([svcFilter, mfrFilter]) ok');
+    } catch (err) {
+      this.debugLog(`dual-filter scan failed (${String(err)}), retrying with svcFilter only`);
+      ble.startBLEScan([svcFilter], scanOpts);
+    }
     this.isScanning = true;
   }
 
@@ -520,7 +619,8 @@ export class DirectLinkManager {
     if (!this.gattServer) {
       return;
     }
-    const frames = encodeGattFrames(JSON.stringify(packetObj), 160);
+    const frames = encodeGattFrames(JSON.stringify(packetObj), SAFE_GATT_CHUNK_BYTES);
+    this.debugLog(`notifying ${frames.length} frames to ${deviceId}`);
     for (let i = 0; i < frames.length; i++) {
       const notify: ble.NotifyCharacteristic = {
         serviceUuid: ZTRANSFER_BLE_SERVICE_UUID,
@@ -530,8 +630,9 @@ export class DirectLinkManager {
       };
       try {
         await this.gattServer.notifyCharacteristicChanged(deviceId, notify);
-      } catch {
-        // Fallback if client didn't subscribe
+        await this.delay(15);
+      } catch (err) {
+        this.debugLog(`notify frame ${i} failed: ${String(err)}`);
       }
     }
   }
@@ -539,6 +640,7 @@ export class DirectLinkManager {
   private async handleInboundBlePacket(deviceId: string, packetJson: string): Promise<void> {
     try {
       const action: DirectLinkActionResult = this.bridge.bleHandlePacket(packetJson);
+      this.debugLog(`inbound action=${action.action} sid=${action.session_id ?? ''}`);
       if (action.session_id) {
         this.sessionDeviceMap.set(action.session_id, deviceId);
       }
@@ -548,7 +650,8 @@ export class DirectLinkManager {
         this.sessionDeviceMap.set(action.pending.session_id, deviceId);
         this.emitStatus(
           this.status,
-          `收到「${action.pending.initiator_nickname}」的蓝牙临时直连请求，请输入 6 位配对码`
+          `收到「${action.pending.initiator_nickname}」的蓝牙临时直连请求，请输入 6 位配对码`,
+          true
         );
       } else if (action.action === 'host_temporary_ap_for_peer' && action.session_id) {
         const creds = await this.startTemporaryP2pGroup('receiver_hosts', action.peer_nickname ?? '对端设备');
@@ -562,10 +665,11 @@ export class DirectLinkManager {
         }
         await this.joinTemporaryCandidateWifi(action.creds, action.peer_nickname ?? '对端设备');
       } else if (action.action === 'failed') {
-        this.emitStatus(this.status, `蓝牙直连握手失败：${action.reason ?? '未知错误'}`);
+        this.emitStatus(this.status, `蓝牙直连握手失败：${action.reason ?? '未知错误'}`, true);
       }
     } catch (err) {
-      this.emitStatus(this.status, `处理蓝牙直连包失败：${err instanceof Error ? err.message : String(err)}`);
+      this.debugLog(`handleInboundBlePacket error: ${String(err)}`);
+      this.emitStatus(this.status, `处理蓝牙直连包失败：${err instanceof Error ? err.message : String(err)}`, true);
     }
   }
 
@@ -591,7 +695,8 @@ export class DirectLinkManager {
     let hostedCreds: DirectApCredentials | undefined = undefined;
     try {
       hostedCreds = await this.startTemporaryP2pGroup('initiator_hosts', peer.nickname);
-    } catch {
+    } catch (err) {
+      this.debugLog(`createGroup failed (${String(err)}), requesting role-swap`);
       hostedCreds = undefined;
     }
 
@@ -622,19 +727,14 @@ export class DirectLinkManager {
     const client = ble.createGattClientDevice(peer.ble_address);
     const rxBuf = new GattFrameBuffer();
     try {
+      this.debugLog(`connecting GATT client to ${peer.ble_address}`);
       await this.connectGattWithWait(client, 6000);
-      try {
-        client.setBLEMtuSize(512);
-        await this.delay(150);
-      } catch {
-        // Default MTU still supported via framing.
-      }
       const services = await client.getServices();
       const targetSvc = services.find(
         (s: ble.GattService) => s.serviceUuid.toLowerCase() === ZTRANSFER_BLE_SERVICE_UUID
       );
       if (!targetSvc) {
-        throw new Error('对端未开启 ZTransfer 蓝牙直连服务');
+        throw new Error('对端未开启 ZTransfer 蓝牙直连服务 (0xFE74)');
       }
       const pairChar = targetSvc.characteristics.find(
         (c: ble.BLECharacteristic) => c.characteristicUuid.toLowerCase() === ZTRANSFER_BLE_PAIRING_CHAR_UUID
@@ -652,8 +752,8 @@ export class DirectLinkManager {
       });
       try {
         await client.setCharacteristicChangeNotification(pairChar, true);
-      } catch {
-        // Continue even if notification descriptor wasn't required.
+      } catch (err) {
+        this.debugLog(`setNotification warning: ${String(err)}`);
       }
 
       await this.writeFramedPacket(client, pairChar, initialPacket);
@@ -661,9 +761,11 @@ export class DirectLinkManager {
         this.status,
         peer.trusted
           ? `已通过蓝牙向「${peer.nickname}」发送加密直连邀请...`
-          : `已通过蓝牙发起连接，请在「${peer.nickname}」输入顶部显示的 6 位配对码`
+          : `已通过蓝牙发起连接，请在「${peer.nickname}」输入顶部显示的 6 位配对码`,
+        true
       );
     } catch (err) {
+      this.debugLog(`exchangeOverBleClient failed: ${String(err)}`);
       try {
         client.disconnect();
         client.close();
@@ -684,13 +786,15 @@ export class DirectLinkManager {
   ): Promise<void> {
     try {
       const action = this.bridge.bleHandlePacket(replyJson);
+      this.debugLog(`client reply action=${action.action}`);
       if (action.action === 'send_packet' && action.packet) {
         await this.writeFramedPacket(client, pairChar, action.packet);
       } else if (action.action === 'wait_on_hosted_ap' && action.reply_packet) {
         await this.writeFramedPacket(client, pairChar, action.reply_packet);
         this.emitStatus(
           this.status,
-          `配对成功！等待「${peer.nickname}」加入临时热点后自动传输...`
+          `配对成功！等待「${peer.nickname}」加入临时热点后自动传输...`,
+          true
         );
       } else if (action.action === 'join_peer_ap' && action.creds) {
         if (action.reply_packet) {
@@ -707,10 +811,11 @@ export class DirectLinkManager {
           trustLongTerm
         );
       } else if (action.action === 'failed') {
-        this.emitStatus(this.status, `蓝牙直连失败：${action.reason ?? '已拒绝'}`);
+        this.emitStatus(this.status, `蓝牙直连失败：${action.reason ?? '已拒绝'}`, true);
       }
     } catch (err) {
-      this.emitStatus(this.status, `蓝牙直连协商异常：${err instanceof Error ? err.message : String(err)}`);
+      this.debugLog(`onClientReplyPacket error: ${String(err)}`);
+      this.emitStatus(this.status, `蓝牙直连协商异常：${err instanceof Error ? err.message : String(err)}`, true);
     }
   }
 
@@ -719,7 +824,8 @@ export class DirectLinkManager {
     pairChar: ble.BLECharacteristic,
     packetObj: Record<string, Object>
   ): Promise<void> {
-    const frames = encodeGattFrames(JSON.stringify(packetObj), 160);
+    const frames = encodeGattFrames(JSON.stringify(packetObj), SAFE_GATT_CHUNK_BYTES);
+    this.debugLog(`writing ${frames.length} frames (20B each)`);
     for (let i = 0; i < frames.length; i++) {
       const writeChar: ble.BLECharacteristic = {
         serviceUuid: pairChar.serviceUuid,
@@ -778,6 +884,7 @@ export class DirectLinkManager {
       // Keep generated defaults if P2P info settles slightly later.
     }
 
+    this.debugLog(`P2P group active ssid=${actualSsid} hostIp=${hostIp}`);
     this.emitStatus(
       {
         active: true,
@@ -794,6 +901,7 @@ export class DirectLinkManager {
   }
 
   async joinTemporaryCandidateWifi(creds: DirectApCredentials, peerNickname: string): Promise<void> {
+    this.debugLog(`joining candidate Wi-Fi ssid=${creds.ssid} host=${creds.host_ip}:${creds.https_port}`);
     const cfg: wifiManager.WifiDeviceConfig = {
       ssid: creds.ssid,
       preSharedKey: creds.passphrase,
@@ -811,7 +919,8 @@ export class DirectLinkManager {
         detail: `正在接入「${peerNickname}」的临时直连热点 ${creds.ssid}（请在系统弹窗点允许）`,
         bleDiag: this.status.bleDiag
       },
-      `正在接入临时直连热点 ${creds.ssid}，请在系统提示中点允许`
+      `正在接入临时直连热点 ${creds.ssid}，请在系统提示中点允许`,
+      true
     );
   }
 
@@ -843,7 +952,8 @@ export class DirectLinkManager {
           detail: '',
           bleDiag: this.status.bleDiag
         },
-        '已关闭临时直连网络并恢复原网络'
+        '已关闭临时直连网络并恢复原网络',
+        true
       );
     }
   }

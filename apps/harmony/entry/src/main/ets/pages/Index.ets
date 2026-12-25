@@ -106,10 +106,13 @@ struct Index {
       if (!this.directLink) {
         this.directLink = new DirectLinkManager(
           this.bridge,
-          (status: ActiveDirectNetworkStatus, toast?: string) => {
+          (status: ActiveDirectNetworkStatus, toast?: string, refreshNow?: boolean) => {
             this.directNetStatus = status;
             if (toast) {
               this.toastMessage = toast;
+            }
+            if (refreshNow) {
+              this.refreshState();
             }
           }
         );

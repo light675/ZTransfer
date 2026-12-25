@@ -6,8 +6,10 @@ use crate::protocol::PROTOCOL_VERSION;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
-/// Custom ZTransfer v1 BLE GATT Service UUID.
-pub const ZTRANSFER_BLE_SERVICE_UUID: &str = "7a540001-5a54-4652-8000-00805f9b34fb";
+/// Custom ZTransfer BLE GATT Service UUID (16-bit Bluetooth Base UUID `0xFE74` so Windows 11
+/// `GattServiceProvider` fits both the connectable service UUID and 22-byte `ServiceData` beacon
+/// cleanly inside a single 31-byte legacy BLE advertisement packet).
+pub const ZTRANSFER_BLE_SERVICE_UUID: &str = "0000fe74-0000-1000-8000-00805f9b34fb";
 
 /// GATT characteristic for authenticated pairing bootstrap & direct-link handshake exchange.
 pub const ZTRANSFER_BLE_PAIRING_CHAR_UUID: &str = "7a540002-5a54-4652-8000-00805f9b34fb";

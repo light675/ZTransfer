@@ -105,6 +105,8 @@ async function sendToBlePeer(peer) {
   }
 }
 
+let lastBleErrorShown = '';
+
 function renderDirectLinkStatus(dl) {
   if (!dl) return;
   const banner = document.getElementById('direct-link-banner');
@@ -115,6 +117,10 @@ function renderDirectLinkStatus(dl) {
     detail.textContent = dl.detail || `临时直连热点 ${dl.ssid}`;
   } else {
     banner.classList.add('hidden');
+  }
+  if (dl.ble_error && dl.ble_error !== lastBleErrorShown) {
+    lastBleErrorShown = dl.ble_error;
+    toast(dl.ble_error);
   }
   if (dl.ble_diag) {
     bleHint.textContent = dl.ble_diag;

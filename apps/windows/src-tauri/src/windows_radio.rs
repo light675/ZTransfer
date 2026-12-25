@@ -1,17 +1,19 @@
 // Copyright 2026 ZTransfer Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Windows platform radio abstraction (v0.3.1):
-//! - Zero-connect BLE discovery via compact `0x5A54` ManufacturerData beacon
-//!   (`BluetoothLEAdvertisementPublisher` + `BluetoothLEAdvertisementWatcher`) fitting inside
-//!   31-byte legacy BLE ADV packets so Windows 11 and HarmonyOS discover each other in <200ms
-//!   without needing GATT connections during scanning.
-//! - BLE GATT Server & Client (`GattServiceProvider` + `BluetoothLEDevice`) used ONLY after the
-//!   user clicks Send to perform SPAKE2 / AES-256-GCM temporary AP negotiation.
-//! - Temporary Wi-Fi Direct Legacy AP Host (`WiFiDirectAdvertisementPublisher`) kept alive until
-//!   teardown, plus Win32 `wlanapi.dll` temporary Wi-Fi client for joining HarmonyOS `createGroup`.
+//! Windows platform radio abstraction (v0.3.2):
+//! - Single connectable `GattServiceProvider` advertising 16-bit Service UUID `0xFE74`
+//!   (`0000fe74-0000-1000-8000-00805f9b34fb`) WITH `SetServiceData(&beacon_ibuf)` so the
+//!   connectable GATT server and the 22-byte `ZT\x02...` discovery beacon travel in ONE
+//!   31-byte legacy BLE packet (no conflict with non-connectable `BluetoothLEAdvertisementPublisher`!).
+//! - `BluetoothLEAdvertisementWatcher` decodes BOTH `0x5A54` ManufacturerData (HarmonyOS)
+//!   and `0x16` 16-bit ServiceData `0xFE74` (Windows peers) without GATT connections.
+//! - Uses 20-byte ATT-minimum-safe GATT framing so writes/notifications never fail on 23-byte MTU.
+//! - Logs detailed timestamped diagnostics to `%LOCALAPPDATA%\ZTransfer\ztransfer-debug.log`.
 
 use serde::{Deserialize, Serialize};
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use ztransfer_core::direct_link::{
     DirectApCredentials, DirectApRole, DirectLinkAction, DirectLinkPacket,
@@ -22,10 +24,40 @@ use ztransfer_core::network::{
     select_transport_link, NetworkCapabilities, NetworkSessionGuard, TransportLinkMode,
 };
 
-/// 128-bit UUIDs matching `ztransfer_core::ble` and HarmonyOS `DirectLinkManager.ets`.
-pub const SERVICE_UUID_U128: u128 = 0x7a540001_5a54_4652_8000_00805f9b34fb;
+/// 16-bit Bluetooth Base Service UUID `0xFE74` (`0000fe74-0000-1000-8000-00805f9b34fb`).
+pub const SERVICE_UUID_U128: u128 = 0x0000fe74_0000_1000_8000_00805f9b34fb;
 pub const PAIRING_CHAR_UUID_U128: u128 = 0x7a540002_5a54_4652_8000_00805f9b34fb;
 pub const INFO_CHAR_UUID_U128: u128 = 0x7a540003_5a54_4652_8000_00805f9b34fb;
+const SAFE_GATT_CHUNK_BYTES: usize = 20;
+
+fn debug_log_path() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("XDG_DATA_HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("ZTransfer")
+        .join("ztransfer-debug.log")
+}
+
+pub fn ble_debug_log(msg: &str) {
+    let path = debug_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 512 * 1024 {
+            let _ = std::fs::write(&path, b"");
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let ts = ztransfer_core::crypto::now_unix_secs();
+        let _ = writeln!(f, "[{ts}] [BLE-WIN] {msg}");
+    }
+}
 
 /// Active temporary direct network status surfaced to the Windows desktop UI.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -98,8 +130,8 @@ impl GattFrameReassembler {
     }
 }
 
-/// Windows radio controller owning BLE ManufacturerData publisher, GATT server, BLE scanner,
-/// temporary Wi-Fi Direct Legacy AP, and temporary `wlanapi` client association.
+/// Windows radio controller owning connectable GATT server (with 0xFE74 ServiceData beacon),
+/// BLE scanner, temporary Wi-Fi Direct Legacy AP, and temporary `wlanapi` client association.
 pub struct WindowsRadioController {
     pub guard: NetworkSessionGuard,
     pub active_ap: Option<TemporaryApInfo>,
@@ -115,9 +147,6 @@ pub struct WindowsRadioController {
     pub zt_ble_adv_seen: u64,
     #[cfg(windows)]
     ap_publisher: Option<windows::Devices::WiFiDirect::WiFiDirectAdvertisementPublisher>,
-    #[cfg(windows)]
-    ble_adv_publisher:
-        Option<windows::Devices::Bluetooth::Advertisement::BluetoothLEAdvertisementPublisher>,
     #[cfg(windows)]
     gatt_provider:
         Option<windows::Devices::Bluetooth::GenericAttributeProfile::GattServiceProvider>,
@@ -150,8 +179,6 @@ impl Default for WindowsRadioController {
             #[cfg(windows)]
             ap_publisher: None,
             #[cfg(windows)]
-            ble_adv_publisher: None,
-            #[cfg(windows)]
             gatt_provider: None,
             #[cfg(windows)]
             pairing_char: None,
@@ -164,7 +191,7 @@ impl Default for WindowsRadioController {
 impl WindowsRadioController {
     fn update_ble_diag_text(&mut self) {
         let adv = if self.ble_adv_active {
-            "广播中(0x5A54)"
+            "广播中(0xFE74)"
         } else {
             "未广播"
         };
@@ -174,38 +201,38 @@ impl WindowsRadioController {
         );
     }
 
-    /// Start background BLE ManufacturerData publisher + GATT server + BLE scanner on Windows.
+    /// Start background connectable GATT server (0xFE74 + ServiceData) + BLE scanner on Windows.
     #[cfg(windows)]
     pub fn start_ble_services(
         radio: Arc<Mutex<WindowsRadioController>>,
         engine: Arc<ZTransferEngine>,
     ) {
         std::thread::spawn(move || {
+            ble_debug_log("starting Windows BLE GATT server (0xFE74 + ServiceData) & watcher");
             let server_res = init_windows_gatt_server(radio.clone(), engine.clone());
-            let adv_res = start_windows_mfr_advertiser(&engine);
             let watch_res = init_windows_ble_watcher(radio.clone(), engine.clone());
 
             let mut r = radio.lock().unwrap();
             let mut errs = Vec::new();
             match server_res {
-                Ok((provider, pair_char)) => {
+                Ok((provider, pair_char, adv_active)) => {
                     r.gatt_provider = Some(provider);
                     r.pairing_char = Some(pair_char);
+                    r.ble_adv_active = adv_active;
                 }
-                Err(e) => errs.push(format!("GATT:{e}")),
-            }
-            match adv_res {
-                Ok(pub_opt) => {
-                    r.ble_adv_active = pub_opt.is_some();
-                    r.ble_adv_publisher = pub_opt;
+                Err(e) => {
+                    ble_debug_log(&format!("GATT server init error: {e}"));
+                    errs.push(format!("GATT:{e}"));
                 }
-                Err(e) => errs.push(format!("ADV:{e}")),
             }
             match watch_res {
                 Ok(watcher) => {
                     r.ble_watcher = Some(watcher);
                 }
-                Err(e) => errs.push(format!("SCAN:{e}")),
+                Err(e) => {
+                    ble_debug_log(&format!("BLE watcher init error: {e}"));
+                    errs.push(format!("SCAN:{e}"));
+                }
             }
 
             if errs.is_empty() {
@@ -214,7 +241,7 @@ impl WindowsRadioController {
                 r.update_ble_diag_text();
             } else {
                 let joined = errs.join("; ");
-                r.ui_status.ble_ready = r.ble_watcher.is_some() || r.ble_adv_publisher.is_some();
+                r.ui_status.ble_ready = r.ble_watcher.is_some() || r.gatt_provider.is_some();
                 r.ui_status.ble_error = Some(joined.clone());
                 r.ui_status.ble_diag = joined;
             }
@@ -281,6 +308,8 @@ impl WindowsRadioController {
             .to_string_lossy();
         publisher.Start().map_err(|e| e.to_string())?;
 
+        ble_debug_log(&format!("Wi-Fi Direct Legacy AP started ssid={ssid}"));
+
         self.ap_publisher = Some(publisher);
         self.guard.mode = Some(TransportLinkMode::WifiDirectLegacyAp);
         self.guard.app_owns_temporary_network = true;
@@ -325,6 +354,7 @@ impl WindowsRadioController {
         passphrase: &str,
         peer_nickname: &str,
     ) -> Result<(), String> {
+        ble_debug_log(&format!("joining temporary Wi-Fi ssid={ssid}"));
         let prev = wlan_connect_temporary_wpa2(ssid, passphrase)?;
         if self.previous_wifi_profile.is_none() {
             self.previous_wifi_profile = prev;
@@ -384,24 +414,65 @@ impl WindowsRadioController {
     }
 }
 
-/// Restart Windows BLE ManufacturerData `0x5A54` publisher after visibility/nickname changes.
+#[cfg(windows)]
+fn start_provider_advertising_with_beacon(
+    provider: &windows::Devices::Bluetooth::GenericAttributeProfile::GattServiceProvider,
+    engine: &Arc<ZTransferEngine>,
+) -> Result<bool, String> {
+    use windows::Devices::Bluetooth::GenericAttributeProfile::GattServiceProviderAdvertisingParameters;
+    use windows::Storage::Streams::DataWriter;
+
+    let Some(beacon_bytes) = engine.ble_mfr_beacon_bytes(true, true) else {
+        return Ok(false);
+    };
+
+    let adv_params = GattServiceProviderAdvertisingParameters::new().map_err(|e| e.to_string())?;
+    adv_params
+        .SetIsDiscoverable(true)
+        .map_err(|e| e.to_string())?;
+    adv_params
+        .SetIsConnectable(true)
+        .map_err(|e| e.to_string())?;
+
+    let writer = DataWriter::new().map_err(|e| e.to_string())?;
+    writer
+        .WriteBytes(&beacon_bytes)
+        .map_err(|e| e.to_string())?;
+    let ibuf = writer.DetachBuffer().map_err(|e| e.to_string())?;
+    if let Err(err) = adv_params.SetServiceData(&ibuf) {
+        ble_debug_log(&format!("SetServiceData warning: {err}"));
+    }
+
+    provider
+        .StartAdvertisingWithParameters(&adv_params)
+        .map_err(|e| format!("StartAdvertisingWithParameters failed: {e}"))?;
+    let st = provider.AdvertisementStatus().ok();
+    ble_debug_log(&format!(
+        "GattServiceProvider advertising started (beacon_len={}, status={st:?})",
+        beacon_bytes.len()
+    ));
+    Ok(true)
+}
+
+/// Restart Windows connectable GATT ServiceData `0xFE74` advertisement after visibility/nickname changes.
 #[cfg(windows)]
 pub fn refresh_windows_ble_beacon(
     radio: &Arc<Mutex<WindowsRadioController>>,
     engine: &Arc<ZTransferEngine>,
 ) {
     let mut r = radio.lock().unwrap();
-    if let Some(prev) = r.ble_adv_publisher.take() {
-        let _ = prev.Stop();
-    }
+    let Some(provider) = r.gatt_provider.clone() else {
+        return;
+    };
+    let _ = provider.StopAdvertising();
     r.ble_adv_active = false;
-    match start_windows_mfr_advertiser(engine) {
-        Ok(pub_opt) => {
-            r.ble_adv_active = pub_opt.is_some();
-            r.ble_adv_publisher = pub_opt;
+    match start_provider_advertising_with_beacon(&provider, engine) {
+        Ok(active) => {
+            r.ble_adv_active = active;
             r.update_ble_diag_text();
         }
         Err(e) => {
+            ble_debug_log(&format!("refresh beacon error: {e}"));
             r.ui_status.ble_error = Some(format!("ADV:{e}"));
             r.ui_status.ble_diag = format!("广播更新失败: {e}");
         }
@@ -413,45 +484,6 @@ pub fn refresh_windows_ble_beacon(
     _radio: &Arc<Mutex<WindowsRadioController>>,
     _engine: &Arc<ZTransferEngine>,
 ) {
-}
-
-#[cfg(windows)]
-fn start_windows_mfr_advertiser(
-    engine: &Arc<ZTransferEngine>,
-) -> Result<
-    Option<windows::Devices::Bluetooth::Advertisement::BluetoothLEAdvertisementPublisher>,
-    String,
-> {
-    use windows::Devices::Bluetooth::Advertisement::{
-        BluetoothLEAdvertisementPublisher, BluetoothLEManufacturerData,
-    };
-    use windows::Storage::Streams::DataWriter;
-
-    let Some(beacon_bytes) = engine.ble_mfr_beacon_bytes(true, true) else {
-        return Ok(None);
-    };
-
-    let publisher = BluetoothLEAdvertisementPublisher::new().map_err(|e| e.to_string())?;
-    let mfr = BluetoothLEManufacturerData::new().map_err(|e| e.to_string())?;
-    mfr.SetCompanyId(ZTRANSFER_BLE_MFR_COMPANY_ID)
-        .map_err(|e| e.to_string())?;
-
-    let writer = DataWriter::new().map_err(|e| e.to_string())?;
-    writer
-        .WriteBytes(&beacon_bytes)
-        .map_err(|e| e.to_string())?;
-    let ibuf = writer.DetachBuffer().map_err(|e| e.to_string())?;
-    mfr.SetData(&ibuf).map_err(|e| e.to_string())?;
-
-    let adv = publisher.Advertisement().map_err(|e| e.to_string())?;
-    adv.ManufacturerData()
-        .map_err(|e| e.to_string())?
-        .Append(&mfr)
-        .map_err(|e| e.to_string())?;
-    publisher
-        .Start()
-        .map_err(|e| format!("BluetoothLEAdvertisementPublisher::Start failed: {e}"))?;
-    Ok(Some(publisher))
 }
 
 /// Initiate an outbound BLE Direct-Link transfer from Windows to a discovered BLE peer.
@@ -469,6 +501,10 @@ pub fn initiate_windows_ble_send(
         .parse::<u64>()
         .map_err(|_| format!("无效蓝牙设备地址: {ble_address}"))?;
     let listen_port = engine.listen_port();
+    ble_debug_log(&format!(
+        "initiate_windows_ble_send addr={addr_u64} nick={target_nickname} trusted={}",
+        trusted_fp.is_some()
+    ));
 
     let hosted_creds: Option<DirectApCredentials> = {
         let mut r = radio.lock().unwrap();
@@ -479,7 +515,12 @@ pub fn initiate_windows_ble_send(
                 ap.passphrase.unwrap_or_default(),
                 ap.listen_host,
             )),
-            Err(_) => None,
+            Err(e) => {
+                ble_debug_log(&format!(
+                    "Windows Legacy AP unavailable ({e}), requesting Role-Swap"
+                ));
+                None
+            }
         }
     };
 
@@ -513,6 +554,7 @@ pub fn initiate_windows_ble_send(
 
     {
         let mut r = radio.lock().unwrap();
+        r.ui_status.ble_error = None;
         r.pending_ble_send_paths = paths.clone();
         r.pending_ble_peer_fp = trusted_fp.clone();
         r.pending_ble_peer_nick = Some(target_nickname.clone());
@@ -529,8 +571,12 @@ pub fn initiate_windows_ble_send(
             paths,
             trust_long_term,
         ) {
+            ble_debug_log(&format!("BLE client exchange failed: {err}"));
+            engine.ble_clear_outbound_pin();
             let mut r = radio.lock().unwrap();
+            r.ui_status.ble_error = Some(format!("蓝牙握手失败：{err}"));
             r.ui_status.detail = format!("蓝牙临时直连失败：{err}");
+            r.ui_status.ble_diag = format!("握手失败：{err}");
         }
     });
 
@@ -605,7 +651,13 @@ fn notify_windows_gatt_subscribers(
     }
     .ok_or_else(|| "Windows BLE GATT 服务未启动".to_string())?;
 
-    for frame in encode_gatt_frames(&json, 160) {
+    let frames = encode_gatt_frames(&json, SAFE_GATT_CHUNK_BYTES);
+    ble_debug_log(&format!(
+        "notifying {} frames ({} bytes JSON) to GATT subscribers",
+        frames.len(),
+        json.len()
+    ));
+    for frame in frames {
         let writer = DataWriter::new().map_err(|e| e.to_string())?;
         writer.WriteBytes(&frame).map_err(|e| e.to_string())?;
         let ibuf = writer.DetachBuffer().map_err(|e| e.to_string())?;
@@ -613,6 +665,7 @@ fn notify_windows_gatt_subscribers(
             .NotifyValueAsync(&ibuf)
             .map_err(|e| e.to_string())?
             .get();
+        std::thread::sleep(std::time::Duration::from_millis(15));
     }
     Ok(())
 }
@@ -625,14 +678,15 @@ fn init_windows_gatt_server(
     (
         windows::Devices::Bluetooth::GenericAttributeProfile::GattServiceProvider,
         windows::Devices::Bluetooth::GenericAttributeProfile::GattLocalCharacteristic,
+        bool,
     ),
     String,
 > {
     use windows::core::GUID;
     use windows::Devices::Bluetooth::GenericAttributeProfile::{
         GattCharacteristicProperties, GattLocalCharacteristic, GattLocalCharacteristicParameters,
-        GattProtectionLevel, GattReadRequestedEventArgs, GattServiceProvider,
-        GattServiceProviderAdvertisingParameters, GattWriteOption, GattWriteRequestedEventArgs,
+        GattProtectionLevel, GattReadRequestedEventArgs, GattServiceProvider, GattWriteOption,
+        GattWriteRequestedEventArgs,
     };
     use windows::Foundation::TypedEventHandler;
     use windows::Storage::Streams::{DataReader, DataWriter};
@@ -736,6 +790,10 @@ fn init_windows_gatt_server(
 
                 let complete = reassembler.lock().unwrap().push(&bytes);
                 if let Some(json) = complete {
+                    ble_debug_log(&format!(
+                        "inbound GATT write assembled ({} bytes)",
+                        json.len()
+                    ));
                     let radio_bg = radio_for_write.clone();
                     let eng_bg = eng_for_write.clone();
                     std::thread::spawn(move || {
@@ -747,18 +805,8 @@ fn init_windows_gatt_server(
         }))
         .map_err(|e| e.to_string())?;
 
-    let adv_params = GattServiceProviderAdvertisingParameters::new().map_err(|e| e.to_string())?;
-    adv_params
-        .SetIsDiscoverable(true)
-        .map_err(|e| e.to_string())?;
-    adv_params
-        .SetIsConnectable(true)
-        .map_err(|e| e.to_string())?;
-    provider
-        .StartAdvertisingWithParameters(&adv_params)
-        .map_err(|e| format!("启动 BLE GATT 服务广播失败: {e}"))?;
-
-    Ok((provider, pair_char))
+    let adv_active = start_provider_advertising_with_beacon(&provider, &engine)?;
+    Ok((provider, pair_char, adv_active))
 }
 
 #[cfg(windows)]
@@ -768,9 +816,11 @@ fn handle_windows_inbound_ble_json(
     json: &str,
 ) {
     let Ok(pkt) = serde_json::from_str::<DirectLinkPacket>(json) else {
+        ble_debug_log("failed to parse inbound BLE JSON packet");
         return;
     };
     let Ok(action) = engine.ble_handle_packet(pkt) else {
+        ble_debug_log("engine.ble_handle_packet returned error");
         return;
     };
     match action {
@@ -851,9 +901,10 @@ fn init_windows_ble_watcher(
                 let addr = args.BluetoothAddress()?;
                 let rssi = args.RawSignalStrengthInDBm()?;
                 let adv = args.Advertisement()?;
-                let mfr_list = adv.ManufacturerData()?;
                 let mut matched_zt = false;
 
+                // 1) Check ManufacturerData (CompanyId 0x5A54 - HarmonyOS)
+                let mfr_list = adv.ManufacturerData()?;
                 for i in 0..mfr_list.Size()? {
                     let section = mfr_list.GetAt(i)?;
                     if section.CompanyId()? != ZTRANSFER_BLE_MFR_COMPANY_ID {
@@ -872,6 +923,33 @@ fn init_windows_ble_watcher(
                         .is_some()
                     {
                         matched_zt = true;
+                    }
+                }
+
+                // 2) Also check 16-bit ServiceData AD type 0x16 (UUID 0xFE74 - Windows peers)
+                if !matched_zt {
+                    let sections = adv.DataSections()?;
+                    for i in 0..sections.Size()? {
+                        let sec = sections.GetAt(i)?;
+                        if sec.DataType()? != 0x16 {
+                            continue;
+                        }
+                        let ibuf = sec.Data()?;
+                        let len = ibuf.Length()? as usize;
+                        if len < 4 {
+                            continue;
+                        }
+                        let mut bytes = vec![0u8; len];
+                        let reader = DataReader::FromBuffer(&ibuf)?;
+                        reader.ReadBytes(&mut bytes)?;
+                        if bytes[0] == 0x74
+                            && bytes[1] == 0xFE
+                            && engine
+                                .ble_ingest_mfr_beacon(&bytes[2..], &addr.to_string(), rssi)
+                                .is_some()
+                        {
+                            matched_zt = true;
+                        }
                     }
                 }
 
@@ -913,30 +991,39 @@ fn run_windows_ble_client_exchange(
     use windows::Foundation::TypedEventHandler;
     use windows::Storage::Streams::{DataReader, DataWriter};
 
+    ble_debug_log(&format!("step=1 FromBluetoothAddressAsync({addr})"));
     let dev = BluetoothLEDevice::FromBluetoothAddressAsync(addr)
-        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("FromBluetoothAddressAsync: {e}"))?
         .get()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("FromBluetoothAddressAsync.get: {e}"))?;
+
+    ble_debug_log("step=2 GetGattServicesForUuidAsync(0xFE74)");
     let svcs = dev
         .GetGattServicesForUuidAsync(GUID::from_u128(SERVICE_UUID_U128))
-        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("GetGattServicesForUuidAsync: {e}"))?
         .get()
-        .map_err(|e| e.to_string())?;
-    let svc = svcs
-        .Services()
-        .map_err(|e| e.to_string())?
-        .GetAt(0)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("GetGattServicesForUuidAsync.get: {e}"))?;
+    let svcs_status = svcs.Status().map_err(|e| e.to_string())?;
+    let svc_list = svcs.Services().map_err(|e| e.to_string())?;
+    if svcs_status != GattCommunicationStatus::Success || svc_list.Size().unwrap_or(0) == 0 {
+        return Err(format!(
+            "未在对端找到 ZTransfer GATT 服务 0xFE74 (status={svcs_status:?}, count={})",
+            svc_list.Size().unwrap_or(0)
+        ));
+    }
+    let svc = svc_list.GetAt(0).map_err(|e| e.to_string())?;
+
+    ble_debug_log("step=3 GetCharacteristicsForUuidAsync(PAIRING)");
     let chars = svc
         .GetCharacteristicsForUuidAsync(GUID::from_u128(PAIRING_CHAR_UUID_U128))
-        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("GetCharacteristicsForUuidAsync: {e}"))?
         .get()
-        .map_err(|e| e.to_string())?;
-    let pair_char = chars
-        .Characteristics()
-        .map_err(|e| e.to_string())?
-        .GetAt(0)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("GetCharacteristicsForUuidAsync.get: {e}"))?;
+    let char_list = chars.Characteristics().map_err(|e| e.to_string())?;
+    if char_list.Size().unwrap_or(0) == 0 {
+        return Err("未找到对端 PAIRING 特征值".into());
+    }
+    let pair_char = char_list.GetAt(0).map_err(|e| e.to_string())?;
 
     let rx = Arc::new(Mutex::new(GattFrameReassembler::default()));
     let (tx_reply, rx_reply) = std::sync::mpsc::channel::<String>();
@@ -959,40 +1046,52 @@ fn run_windows_ble_client_exchange(
             }
             Ok(())
         }))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("ValueChanged hook: {e}"))?;
 
-    let _ = pair_char
+    ble_debug_log("step=4 WriteCCCD(Notify)");
+    let cccd_st = pair_char
         .WriteClientCharacteristicConfigurationDescriptorAsync(
             GattClientCharacteristicConfigurationDescriptorValue::Notify,
         )
-        .map_err(|e| e.to_string())?
-        .get();
+        .map_err(|e| format!("WriteCCCD: {e}"))?
+        .get()
+        .map_err(|e| format!("WriteCCCD.get: {e}"))?;
+    ble_debug_log(&format!("step=4 WriteCCCD result={cccd_st:?}"));
 
     let write_pkt = |pkt: &DirectLinkPacket| -> Result<(), String> {
         let json = serde_json::to_string(pkt).map_err(|e| e.to_string())?;
-        for frame in encode_gatt_frames(&json, 160) {
+        let frames = encode_gatt_frames(&json, SAFE_GATT_CHUNK_BYTES);
+        ble_debug_log(&format!(
+            "writing {} frames ({} bytes JSON, 20B chunks)",
+            frames.len(),
+            json.len()
+        ));
+        for (idx, frame) in frames.iter().enumerate() {
             let writer = DataWriter::new().map_err(|e| e.to_string())?;
-            writer.WriteBytes(&frame).map_err(|e| e.to_string())?;
+            writer.WriteBytes(frame).map_err(|e| e.to_string())?;
             let ibuf = writer.DetachBuffer().map_err(|e| e.to_string())?;
             let st = pair_char
                 .WriteValueAsync(&ibuf)
-                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("WriteValueAsync frame {idx}: {e}"))?
                 .get()
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("WriteValueAsync.get frame {idx}: {e}"))?;
             if st != GattCommunicationStatus::Success {
-                return Err("BLE GATT 写入失败".into());
+                return Err(format!("BLE GATT 第 {idx} 帧写入失败 (status={st:?})"));
             }
         }
         Ok(())
     };
 
+    ble_debug_log("step=5 writing initial DirectLinkPacket");
     write_pkt(&initial_pkt)?;
+    ble_debug_log("step=6 initial packet sent! waiting for peer reply...");
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(125);
     while std::time::Instant::now() < deadline {
         let rem = deadline.saturating_duration_since(std::time::Instant::now());
         match rx_reply.recv_timeout(rem) {
             Ok(reply_json) => {
+                ble_debug_log(&format!("received peer reply ({} bytes)", reply_json.len()));
                 let pkt: DirectLinkPacket =
                     serde_json::from_str(&reply_json).map_err(|e| e.to_string())?;
                 let action = engine.ble_handle_packet(pkt).map_err(|e| e.to_string())?;
