@@ -34,6 +34,8 @@ struct Index {
   @State pinInput: string = '';
   @State pinTrustLongTerm: boolean = true;
   @State showTrustedPanel: boolean = false;
+  @State initError: string = '';
+  @State discoveryWarning: string = '';
   @State toastMessage: string = '正在初始化本地加密直传引擎...';
 
   private bridge: NativeZTransferBridge = new NativeZTransferBridge();
@@ -53,8 +55,12 @@ struct Index {
   }
 
   private initEngine(): void {
+    this.initError = '';
     try {
       const ctx = getContext(this) as common.UIAbilityContext;
+      if (!ctx || !ctx.filesDir) {
+        throw new Error('无法获取应用沙箱目录 filesDir');
+      }
       const filesDir = ctx.filesDir;
       this.cacheDir = ctx.cacheDir;
       const dataDir = `${filesDir}/ztransfer_data`;
@@ -62,11 +68,15 @@ struct Index {
       const snap = this.bridge.initNode(dataDir, recvDir, this.nickname);
       this.applySnapshot(snap);
       this.toastMessage = '就绪 · 局域网端到端 mTLS 1.3 加密直传';
-      this.pollTimerId = setInterval(() => {
-        this.refreshState();
-      }, 1000);
+      if (this.pollTimerId < 0) {
+        this.pollTimerId = setInterval(() => {
+          this.refreshState();
+        }, 1000);
+      }
     } catch (err) {
-      this.toastMessage = `初始化失败：${String(err)}`;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.initError = msg;
+      this.toastMessage = `初始化失败：${msg}`;
     }
   }
 
@@ -81,6 +91,7 @@ struct Index {
 
   private applySnapshot(snap: EngineStateSnapshot): void {
     this.visibilityMode = snap.visibility;
+    this.discoveryWarning = snap.discovery_warning ?? '';
     this.nearbyDevices = snap.nearby_devices;
     this.trustedPeers = snap.trusted_peers;
     this.pendingPairings = snap.pending_pairings;
@@ -191,27 +202,39 @@ struct Index {
               .fontSize(12)
               .backgroundColor(this.visibilityMode === 'everyone' ? '#2F81F7' : '#1C2531')
               .onClick(() => {
-                this.bridge.setVisibility('everyone');
-                this.visibilityMode = 'everyone';
-                this.toastMessage = '可见性：所有人可见';
+                try {
+                  this.bridge.setVisibility('everyone');
+                  this.visibilityMode = 'everyone';
+                  this.toastMessage = '可见性：所有人可见';
+                } catch (e) {
+                  this.toastMessage = `切换可见性失败：${e instanceof Error ? e.message : String(e)}`;
+                }
               })
             Button('仅信任设备')
               .layoutWeight(1)
               .fontSize(12)
               .backgroundColor(this.visibilityMode === 'trusted_only' ? '#2F81F7' : '#1C2531')
               .onClick(() => {
-                this.bridge.setVisibility('trusted_only');
-                this.visibilityMode = 'trusted_only';
-                this.toastMessage = '可见性：仅已信任设备可见';
+                try {
+                  this.bridge.setVisibility('trusted_only');
+                  this.visibilityMode = 'trusted_only';
+                  this.toastMessage = '可见性：仅已信任设备可见';
+                } catch (e) {
+                  this.toastMessage = `切换可见性失败：${e instanceof Error ? e.message : String(e)}`;
+                }
               })
             Button('不可见')
               .layoutWeight(1)
               .fontSize(12)
               .backgroundColor(this.visibilityMode === 'invisible' ? '#2F81F7' : '#1C2531')
               .onClick(() => {
-                this.bridge.setVisibility('invisible');
-                this.visibilityMode = 'invisible';
-                this.toastMessage = '可见性：不可见（仍可主动发送）';
+                try {
+                  this.bridge.setVisibility('invisible');
+                  this.visibilityMode = 'invisible';
+                  this.toastMessage = '可见性：不可见（仍可主动发送）';
+                } catch (e) {
+                  this.toastMessage = `切换可见性失败：${e instanceof Error ? e.message : String(e)}`;
+                }
               })
           }
           .width('100%')
@@ -220,6 +243,44 @@ struct Index {
         .padding(12)
         .borderRadius(12)
         .backgroundColor('#161D26')
+
+        // Prominent top diagnostic error card when native init fails
+        if (this.initError.length > 0) {
+          Column({ space: 8 }) {
+            Text('初始化失败（诊断详情）')
+              .fontSize(14)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#FF7B72')
+              .width('100%')
+            Text(this.initError)
+              .fontSize(12)
+              .fontColor('#FFD8D5')
+              .width('100%')
+            Button('重试初始化')
+              .fontSize(12)
+              .backgroundColor('#2F81F7')
+              .onClick(() => {
+                this.initEngine();
+              })
+          }
+          .width('100%')
+          .padding(12)
+          .borderRadius(12)
+          .backgroundColor('#3A1D1F')
+        }
+
+        if (this.discoveryWarning.length > 0) {
+          Column({ space: 4 }) {
+            Text(`局域网发现警告：${this.discoveryWarning}`)
+              .fontSize(12)
+              .fontColor('#F2CC60')
+              .width('100%')
+          }
+          .width('100%')
+          .padding(10)
+          .borderRadius(10)
+          .backgroundColor('#2E2614')
+        }
 
         // Active Outbound 6-Digit PIN Card (Initiator)
         if (this.activeOutboundPin) {

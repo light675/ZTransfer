@@ -81,6 +81,7 @@ export interface EngineStateSnapshot {
   listen_port: number;
   receive_dir: string;
   free_space_bytes: number;
+  discovery_warning?: string;
   nearby_devices: DiscoveredDevice[];
   trusted_peers: TrustedPeerView[];
   pending_pairings: PendingPairingView[];
@@ -132,7 +133,15 @@ interface BatchIdResult {
 }
 
 function callNative<T>(command: string, payloadJson: string): T {
+  if (!ztransferNative || typeof ztransferNative.invoke !== 'function') {
+    throw new Error(
+      '原生核心库 libztransfer_napi.so 未加载。请先在仓库根目录执行 scripts\\build-harmony-rust-napi.ps1 生成 arm64-v8a / x86_64 动态库，再在 DevEco Studio 重新构建运行。'
+    );
+  }
   const raw = ztransferNative.invoke(command, payloadJson);
+  if (!raw || raw.length === 0) {
+    throw new Error(`原生核心返回空响应: ${command}`);
+  }
   const parsed = JSON.parse(raw) as NativeEnvelope<T>;
   if (!parsed.ok) {
     throw new Error(parsed.error ?? `Native command failed: ${command}`);

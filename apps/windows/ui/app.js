@@ -3,7 +3,6 @@
 
 const invoke = window.__TAURI__?.core?.invoke;
 const listen = window.__TAURI__?.event?.listen;
-const dialogOpen = window.__TAURI__?.dialog?.open;
 
 let stagedPaths = [];
 let latestState = null;
@@ -25,12 +24,14 @@ function toast(msg) {
 }
 
 function addStagedPaths(paths) {
+  const before = stagedPaths.length;
   const set = new Set(stagedPaths);
   for (const p of paths) {
     if (p) set.add(p);
   }
   stagedPaths = Array.from(set);
   renderStaged();
+  return stagedPaths.length - before;
 }
 
 function renderStaged() {
@@ -85,6 +86,9 @@ function renderState(st) {
   }
   document.getElementById('recv-summary').textContent =
     `保存到：${st.receive_dir} · 可用空间 ${fmtBytes(st.free_space_bytes)}`;
+  if (st.discovery_warning) {
+    toast(`局域网发现警告：${st.discovery_warning}`);
+  }
   document.getElementById('trusted-count').textContent = String(st.trusted_peers.length);
 
   document.querySelectorAll('.seg-btn').forEach((btn) => {
@@ -275,9 +279,23 @@ function renderTrustedModal(peers) {
 async function refreshState() {
   if (!invoke) return;
   try {
-    const st = await invoke('get_state');
+    const [st, drag] = await Promise.all([
+      invoke('get_state'),
+      invoke('drain_drag_state').catch(() => null),
+    ]);
+    if (drag) {
+      dz.classList.toggle('drag-over', Boolean(drag.drag_hover));
+      if (Array.isArray(drag.dropped_paths) && drag.dropped_paths.length) {
+        const added = addStagedPaths(drag.dropped_paths);
+        if (added > 0) {
+          toast(`已拖入 ${added} 个项目，点击右侧设备即可发送`);
+        }
+      }
+    }
     renderState(st);
-  } catch (_) {}
+  } catch (err) {
+    toast(`状态同步失败：${err}`);
+  }
 }
 
 document.querySelectorAll('.seg-btn').forEach((btn) => {
@@ -296,26 +314,50 @@ document.getElementById('nickname-input').onchange = async (e) => {
 };
 
 document.getElementById('btn-pick-files').onclick = async () => {
-  if (!dialogOpen) return;
-  const selected = await dialogOpen({ multiple: true, directory: false });
-  if (Array.isArray(selected)) addStagedPaths(selected);
-  else if (typeof selected === 'string') addStagedPaths([selected]);
+  if (!invoke) {
+    toast('桌面桥接未就绪，请通过 ZTransfer Windows 客户端打开');
+    return;
+  }
+  try {
+    const selected = await invoke('pick_files');
+    if (Array.isArray(selected) && selected.length) {
+      addStagedPaths(selected);
+      toast(`已选择 ${selected.length} 个文件，点击右侧设备即可发送`);
+    }
+  } catch (err) {
+    toast(`选择文件失败：${err}`);
+  }
 };
 
 document.getElementById('btn-pick-folder').onclick = async () => {
-  if (!dialogOpen) return;
-  const selected = await dialogOpen({ multiple: true, directory: true });
-  if (Array.isArray(selected)) addStagedPaths(selected);
-  else if (typeof selected === 'string') addStagedPaths([selected]);
+  if (!invoke) {
+    toast('桌面桥接未就绪，请通过 ZTransfer Windows 客户端打开');
+    return;
+  }
+  try {
+    const selected = await invoke('pick_folders');
+    if (Array.isArray(selected) && selected.length) {
+      addStagedPaths(selected);
+      toast(`已选择 ${selected.length} 个文件夹，点击右侧设备即可发送`);
+    }
+  } catch (err) {
+    toast(`选择文件夹失败：${err}`);
+  }
 };
 
 document.getElementById('btn-choose-recv').onclick = async () => {
-  if (!dialogOpen || !invoke) return;
-  const dir = await dialogOpen({ multiple: false, directory: true });
-  if (typeof dir === 'string') {
-    await invoke('set_receive_dir', { path: dir });
-    toast(`已更新接收目录：${dir}`);
-    refreshState();
+  if (!invoke) {
+    toast('桌面桥接未就绪，请通过 ZTransfer Windows 客户端打开');
+    return;
+  }
+  try {
+    const dir = await invoke('pick_receive_dir');
+    if (typeof dir === 'string' && dir.length) {
+      toast(`已更新接收目录：${dir}`);
+      refreshState();
+    }
+  } catch (err) {
+    toast(`更改保存目录失败：${err}`);
   }
 };
 
@@ -331,9 +373,20 @@ document.getElementById('btn-close-modal').onclick = () => {
   document.getElementById('trusted-modal').classList.add('hidden');
 };
 
-// Native Tauri v2 Drag & Drop support for files AND folders!
+// Native Tauri v2 Rust-backed Drag & Drop support for files AND folders!
 const dz = document.getElementById('dropzone');
 if (listen) {
+  listen('ztransfer-drag-hover', (event) => {
+    dz.classList.toggle('drag-over', Boolean(event?.payload));
+  });
+  listen('ztransfer-drag-drop', (event) => {
+    dz.classList.remove('drag-over');
+    const paths = event?.payload;
+    if (Array.isArray(paths) && paths.length) {
+      addStagedPaths(paths);
+      toast(`已拖入 ${paths.length} 个项目，点击右侧设备即可发送`);
+    }
+  });
   listen('tauri://drag-enter', () => dz.classList.add('drag-over'));
   listen('tauri://drag-leave', () => dz.classList.remove('drag-over'));
   listen('tauri://drag-drop', (event) => {
@@ -347,4 +400,4 @@ if (listen) {
 }
 
 refreshState();
-setInterval(refreshState, 1000);
+setInterval(refreshState, 600);

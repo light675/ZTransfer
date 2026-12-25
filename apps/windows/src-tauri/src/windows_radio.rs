@@ -102,10 +102,7 @@ impl WindowsRadioController {
         .map_err(|e| e.to_string())?;
         let legacy = adv.LegacySettings().map_err(|e| e.to_string())?;
         legacy.SetIsEnabled(true).map_err(|e| e.to_string())?;
-        let ssid = legacy
-            .Ssid()
-            .map_err(|e| e.to_string())?
-            .to_string_lossy();
+        let ssid = legacy.Ssid().map_err(|e| e.to_string())?.to_string_lossy();
         let passphrase = legacy
             .Passphrase()
             .map_err(|e| e.to_string())?
@@ -136,7 +133,10 @@ impl WindowsRadioController {
         _user_confirmed: bool,
         _existing_hotspot_active: bool,
     ) -> Result<TemporaryApInfo, String> {
-        Err("Wi-Fi Direct Legacy AP requires Windows WinRT runtime; use manual hotspot or LAN.".into())
+        Err(
+            "Wi-Fi Direct Legacy AP requires Windows WinRT runtime; use manual hotspot or LAN."
+                .into(),
+        )
     }
 
     /// Release ONLY an app-created temporary Wi-Fi Direct AP; never stop user hotspots.

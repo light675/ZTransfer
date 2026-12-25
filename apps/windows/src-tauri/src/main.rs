@@ -3,20 +3,30 @@
 
 //! ZTransfer v0.2 Windows Tauri v2 backend.
 //! Zero-config local LAN discovery, 3-tier visibility, 6-digit PIN SPAKE2+mTLS pairing,
-//! drag-and-drop file/folder transfers with 3-tier adaptive Zstd compression.
+//! native file/folder pickers and OS-level drag-and-drop with 3-tier adaptive Zstd compression.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod windows_radio;
 
+use serde::Serialize;
 use std::path::PathBuf;
-use std::sync::Arc;
-use tauri::State;
+use std::sync::{Arc, Mutex};
+use tauri::{DragDropEvent, Emitter, Manager, State, WindowEvent};
+use tauri_plugin_dialog::DialogExt;
 use ztransfer_core::discovery::{VisibilityMode, DEFAULT_DISCOVERY_PORT};
 use ztransfer_core::engine::{EngineStateSnapshot, ZTransferEngine};
 
 struct DesktopState {
     engine: Arc<ZTransferEngine>,
+    dropped_paths: Mutex<Vec<String>>,
+    drag_hover: Mutex<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct DragStateDelta {
+    dropped_paths: Vec<String>,
+    drag_hover: bool,
 }
 
 #[tauri::command]
@@ -25,9 +35,91 @@ fn get_state(state: State<'_, DesktopState>) -> EngineStateSnapshot {
 }
 
 #[tauri::command]
+fn drain_drag_state(state: State<'_, DesktopState>) -> DragStateDelta {
+    let dropped_paths = {
+        let mut queue = state.dropped_paths.lock().unwrap();
+        std::mem::take(&mut *queue)
+    };
+    let drag_hover = *state.drag_hover.lock().unwrap();
+    DragStateDelta {
+        dropped_paths,
+        drag_hover,
+    }
+}
+
+#[tauri::command]
+async fn pick_files(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let picked = app
+            .dialog()
+            .file()
+            .set_title("选择要发送的文件")
+            .blocking_pick_files();
+        let Some(items) = picked else {
+            return Vec::new();
+        };
+        items
+            .into_iter()
+            .filter_map(|fp| fp.into_path().ok())
+            .map(|p| p.to_string_lossy().to_string())
+            .collect()
+    })
+    .await
+    .map_err(|e| format!("打开文件选择器失败: {e}"))
+}
+
+#[tauri::command]
+async fn pick_folders(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let picked = app
+            .dialog()
+            .file()
+            .set_title("选择要发送的文件夹")
+            .blocking_pick_folders();
+        let Some(items) = picked else {
+            return Vec::new();
+        };
+        items
+            .into_iter()
+            .filter_map(|fp| fp.into_path().ok())
+            .map(|p| p.to_string_lossy().to_string())
+            .collect()
+    })
+    .await
+    .map_err(|e| format!("打开文件夹选择器失败: {e}"))
+}
+
+#[tauri::command]
+async fn pick_receive_dir(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopState>,
+) -> Result<Option<String>, String> {
+    let picked = tokio::task::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_title("选择接收保存目录")
+            .blocking_pick_folder()
+    })
+    .await
+    .map_err(|e| format!("打开目录选择器失败: {e}"))?;
+
+    let Some(fp) = picked else {
+        return Ok(None);
+    };
+    let dir = fp
+        .into_path()
+        .map_err(|e| format!("无效的保存目录路径: {e}"))?;
+    let dir_str = dir.to_string_lossy().to_string();
+    state
+        .engine
+        .set_receive_dir(dir)
+        .map_err(|e| e.to_string())?;
+    Ok(Some(dir_str))
+}
+
+#[tauri::command]
 fn set_visibility(state: State<'_, DesktopState>, mode: String) -> Result<(), String> {
-    let parsed = VisibilityMode::parse(&mode)
-        .ok_or_else(|| format!("无效可见性模式: {mode}"))?;
+    let parsed = VisibilityMode::parse(&mode).ok_or_else(|| format!("无效可见性模式: {mode}"))?;
     state.engine.set_visibility(parsed);
     Ok(())
 }
@@ -173,9 +265,47 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(DesktopState {
             engine: Arc::new(engine),
+            dropped_paths: Mutex::new(Vec::new()),
+            drag_hover: Mutex::new(false),
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::DragDrop(drag_event) = event {
+                let state = window.state::<DesktopState>();
+                match drag_event {
+                    DragDropEvent::Enter { .. } => {
+                        *state.drag_hover.lock().unwrap() = true;
+                        let _ = window.emit("ztransfer-drag-hover", true);
+                    }
+                    DragDropEvent::Leave => {
+                        *state.drag_hover.lock().unwrap() = false;
+                        let _ = window.emit("ztransfer-drag-hover", false);
+                    }
+                    DragDropEvent::Drop { paths, .. } => {
+                        *state.drag_hover.lock().unwrap() = false;
+                        let str_paths: Vec<String> = paths
+                            .iter()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .collect();
+                        if !str_paths.is_empty() {
+                            state
+                                .dropped_paths
+                                .lock()
+                                .unwrap()
+                                .extend(str_paths.iter().cloned());
+                            let _ = window.emit("ztransfer-drag-drop", &str_paths);
+                        }
+                        let _ = window.emit("ztransfer-drag-hover", false);
+                    }
+                    _ => {}
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_state,
+            drain_drag_state,
+            pick_files,
+            pick_folders,
+            pick_receive_dir,
             set_visibility,
             set_nickname,
             set_receive_dir,

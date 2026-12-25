@@ -6,6 +6,11 @@
 //! - `TrustedOnly`: advertises ONLY 15-minute rotating anonymous HMAC tags so strangers
 //!   cannot identify or see the device, while trusted peers immediately recognize it.
 //! - `Invisible`: emits zero beacons and ignores all discovery traffic.
+//!
+//! Multi-NIC resilient: joins multicast and emits both per-interface multicast AND
+//! directed subnet broadcast (`ip | !netmask`) across every active non-loopback IPv4 adapter
+//! so Windows hosts with WSL/Hyper-V/VPN virtual NICs and Wi-Fi routers that filter
+//! multicast still discover HarmonyOS devices reliably.
 
 use crate::crypto::now_unix_secs;
 use crate::error::Result;
@@ -15,7 +20,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use socket2::{Domain, Protocol, Socket, Type};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -33,6 +38,12 @@ pub const TRUSTED_TAG_SLOT_SECS: i64 = 900;
 
 /// Device stale timeout (seconds without beacon).
 pub const DEVICE_STALE_SECS: i64 = 15;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalIpv4Interface {
+    pub ip: Ipv4Addr,
+    pub broadcast: Option<Ipv4Addr>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -197,13 +208,145 @@ pub fn evaluate_beacon(
     }
 }
 
-/// Live background LAN discovery service (UDP multicast + local broadcast).
+/// Enumerate active non-loopback, non-link-local IPv4 interfaces on this device.
+#[cfg(unix)]
+pub fn enumerate_local_ipv4_interfaces() -> Vec<LocalIpv4Interface> {
+    let mut out = Vec::new();
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut ifap) } != 0 || ifap.is_null() {
+        return out;
+    }
+    let mut cur = ifap;
+    while !cur.is_null() {
+        let ifa = unsafe { &*cur };
+        cur = ifa.ifa_next;
+        let flags = ifa.ifa_flags as i32;
+        let is_up = (flags & libc::IFF_UP) != 0;
+        let is_loopback = (flags & libc::IFF_LOOPBACK) != 0;
+        if !is_up || is_loopback || ifa.ifa_addr.is_null() {
+            continue;
+        }
+        let sa_family = unsafe { (*ifa.ifa_addr).sa_family } as i32;
+        if sa_family != libc::AF_INET {
+            continue;
+        }
+        let sin = unsafe { &*(ifa.ifa_addr.cast::<libc::sockaddr_in>()) };
+        let ip = Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes());
+        if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() {
+            continue;
+        }
+        let broadcast = if !ifa.ifa_netmask.is_null() {
+            let mask_sin = unsafe { &*(ifa.ifa_netmask.cast::<libc::sockaddr_in>()) };
+            let mask = u32::from(Ipv4Addr::from(mask_sin.sin_addr.s_addr.to_ne_bytes()));
+            if mask != 0 && mask != u32::MAX {
+                Some(Ipv4Addr::from(u32::from(ip) | !mask))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if !out.iter().any(|x: &LocalIpv4Interface| x.ip == ip) {
+            out.push(LocalIpv4Interface { ip, broadcast });
+        }
+    }
+    unsafe { libc::freeifaddrs(ifap) };
+    out
+}
+
+/// Enumerate active non-loopback, non-link-local IPv4 interfaces on Windows.
+#[cfg(windows)]
+pub fn enumerate_local_ipv4_interfaces() -> Vec<LocalIpv4Interface> {
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+    let mut out = Vec::new();
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut buf_len: u32 = 16 * 1024;
+    let mut aligned_buf = vec![0u64; (buf_len as usize).div_ceil(8)];
+
+    let mut rc = unsafe {
+        GetAdaptersAddresses(
+            u32::from(AF_INET),
+            flags,
+            std::ptr::null(),
+            aligned_buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+            &mut buf_len,
+        )
+    };
+    if rc == ERROR_BUFFER_OVERFLOW {
+        aligned_buf.resize((buf_len as usize).div_ceil(8), 0);
+        rc = unsafe {
+            GetAdaptersAddresses(
+                u32::from(AF_INET),
+                flags,
+                std::ptr::null(),
+                aligned_buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                &mut buf_len,
+            )
+        };
+    }
+    if rc != ERROR_SUCCESS {
+        return out;
+    }
+
+    let mut cur = aligned_buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    while !cur.is_null() {
+        let adapter = unsafe { &*cur };
+        cur = adapter.Next;
+        if adapter.OperStatus != IfOperStatusUp {
+            continue;
+        }
+        let mut ua = adapter.FirstUnicastAddress;
+        while !ua.is_null() {
+            let item = unsafe { &*ua };
+            ua = item.Next;
+            if item.Address.lpSockaddr.is_null()
+                || (item.Address.iSockaddrLength as usize) < std::mem::size_of::<SOCKADDR_IN>()
+            {
+                continue;
+            }
+            let sin = unsafe { &*(item.Address.lpSockaddr.cast::<SOCKADDR_IN>()) };
+            if sin.sin_family != AF_INET {
+                continue;
+            }
+            let ip = Ipv4Addr::from(unsafe { sin.sin_addr.S_un.S_addr }.to_ne_bytes());
+            if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() {
+                continue;
+            }
+            let prefix = item.OnLinkPrefixLength;
+            let broadcast = if (1..=30).contains(&prefix) {
+                let mask = !0u32 << (32 - prefix);
+                Some(Ipv4Addr::from(u32::from(ip) | !mask))
+            } else {
+                None
+            };
+            if !out.iter().any(|x: &LocalIpv4Interface| x.ip == ip) {
+                out.push(LocalIpv4Interface { ip, broadcast });
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn enumerate_local_ipv4_interfaces() -> Vec<LocalIpv4Interface> {
+    Vec::new()
+}
+
+/// Live background LAN discovery service (multi-NIC UDP multicast + directed subnet broadcast).
 pub struct LanDiscoveryService {
     ephemeral_id: String,
     visibility: Arc<RwLock<VisibilityMode>>,
     nickname: Arc<RwLock<String>>,
     https_port: Arc<RwLock<u16>>,
     devices: Arc<Mutex<HashMap<String, DiscoveredDevice>>>,
+    warning: Option<String>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join_handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -226,7 +369,7 @@ impl LanDiscoveryService {
         let https_port = Arc::new(RwLock::new(initial_https_port));
         let devices = Arc::new(Mutex::new(HashMap::<String, DiscoveredDevice>::new()));
 
-        let socket = bind_reusable_udp(discovery_port, multicast_addr)?;
+        let (socket, initial_joined) = bind_reusable_udp(discovery_port, multicast_addr)?;
         let udp = Arc::new(UdpSocket::from_std(socket)?);
 
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -236,45 +379,53 @@ impl LanDiscoveryService {
         let nick_clone = nickname.clone();
         let port_clone = https_port.clone();
         let devs_clone = devices.clone();
-        let target_mcast = SocketAddr::V4(SocketAddrV4::new(multicast_addr, discovery_port));
-        let target_bcast = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, discovery_port));
 
         let join_handle = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(2));
             let mut initial_burst = tokio::time::interval(Duration::from_millis(120));
             let mut burst_left: u8 = 3;
+            let mut joined_ifaces: HashSet<Ipv4Addr> = initial_joined;
+            let mut tick_count: u64 = 0;
             let mut recv_buf = vec![0u8; 8192];
             loop {
                 tokio::select! {
                     _ = &mut shutdown_rx => break,
                     _ = initial_burst.tick(), if burst_left > 0 => {
                         burst_left -= 1;
-                        let mode = *vis_clone.read().unwrap();
-                        let nick = nick_clone.read().unwrap().clone();
-                        let hp = *port_clone.read().unwrap();
-                        let peers = store.list_paired_peers().unwrap_or_default();
-                        let now = now_unix_secs();
-                        if let Some(beacon) = build_beacon(mode, &ephem_clone, &nick, hp, &peers, now) {
-                            if let Ok(payload) = serde_json::to_vec(&beacon) {
-                                let _ = udp.send_to(&payload, target_mcast).await;
-                                let _ = udp.send_to(&payload, target_bcast).await;
-                            }
-                        }
+                        emit_beacon_tick(
+                            &udp,
+                            multicast_addr,
+                            discovery_port,
+                            &vis_clone,
+                            &nick_clone,
+                            &port_clone,
+                            &ephem_clone,
+                            &store,
+                        ).await;
                     }
                     _ = interval.tick() => {
-                        let mode = *vis_clone.read().unwrap();
-                        let nick = nick_clone.read().unwrap().clone();
-                        let hp = *port_clone.read().unwrap();
-                        let peers = store.list_paired_peers().unwrap_or_default();
-                        let now = now_unix_secs();
-
-                        if let Some(beacon) = build_beacon(mode, &ephem_clone, &nick, hp, &peers, now) {
-                            if let Ok(payload) = serde_json::to_vec(&beacon) {
-                                let _ = udp.send_to(&payload, target_mcast).await;
-                                let _ = udp.send_to(&payload, target_bcast).await;
+                        tick_count = tick_count.wrapping_add(1);
+                        // Re-join multicast on any newly up Wi-Fi / LAN interface every ~10 seconds.
+                        if tick_count % 5 == 0 {
+                            for iface in enumerate_local_ipv4_interfaces() {
+                                if joined_ifaces.insert(iface.ip) {
+                                    let _ = udp.join_multicast_v4(multicast_addr, iface.ip);
+                                }
                             }
                         }
 
+                        emit_beacon_tick(
+                            &udp,
+                            multicast_addr,
+                            discovery_port,
+                            &vis_clone,
+                            &nick_clone,
+                            &port_clone,
+                            &ephem_clone,
+                            &store,
+                        ).await;
+
+                        let now = now_unix_secs();
                         let mut map = devs_clone.lock().unwrap();
                         map.retain(|_, d| now - d.last_seen_unix <= DEVICE_STALE_SECS);
                     }
@@ -284,7 +435,17 @@ impl LanDiscoveryService {
                                 let peers = store.list_paired_peers().unwrap_or_default();
                                 let now = now_unix_secs();
                                 if let Some(dev) = evaluate_beacon(&beacon, remote.ip(), &ephem_clone, &peers, now) {
-                                    devs_clone.lock().unwrap().insert(dev.id.clone(), dev);
+                                    let mut map = devs_clone.lock().unwrap();
+                                    // Avoid overwriting a real LAN IP with a loopback echo of the same peer.
+                                    let replace = !matches!(
+                                        map.get(&dev.id),
+                                        Some(existing)
+                                            if remote.ip().is_loopback()
+                                                && existing.host != "127.0.0.1"
+                                    );
+                                    if replace {
+                                        map.insert(dev.id.clone(), dev);
+                                    }
                                 }
                             }
                         }
@@ -299,9 +460,36 @@ impl LanDiscoveryService {
             nickname,
             https_port,
             devices,
+            warning: None,
             shutdown_tx: Some(shutdown_tx),
             join_handle: Some(join_handle),
         })
+    }
+
+    /// Create an inactive discovery placeholder when UDP binding is blocked by OS/sandbox,
+    /// allowing the core engine to remain initialized and surface a diagnostic warning.
+    pub fn inactive(
+        initial_visibility: VisibilityMode,
+        initial_nickname: String,
+        initial_https_port: u16,
+        warning: String,
+    ) -> Self {
+        let mut id_bytes = [0u8; 8];
+        rand::thread_rng().fill_bytes(&mut id_bytes);
+        Self {
+            ephemeral_id: hex::encode(id_bytes),
+            visibility: Arc::new(RwLock::new(initial_visibility)),
+            nickname: Arc::new(RwLock::new(initial_nickname)),
+            https_port: Arc::new(RwLock::new(initial_https_port)),
+            devices: Arc::new(Mutex::new(HashMap::new())),
+            warning: Some(warning),
+            shutdown_tx: None,
+            join_handle: None,
+        }
+    }
+
+    pub fn warning(&self) -> Option<String> {
+        self.warning.clone()
     }
 
     pub fn ephemeral_id(&self) -> &str {
@@ -348,7 +536,65 @@ impl LanDiscoveryService {
     }
 }
 
-fn bind_reusable_udp(port: u16, multicast_addr: Ipv4Addr) -> Result<std::net::UdpSocket> {
+#[allow(clippy::too_many_arguments)]
+async fn emit_beacon_tick(
+    udp: &UdpSocket,
+    multicast_addr: Ipv4Addr,
+    discovery_port: u16,
+    visibility: &RwLock<VisibilityMode>,
+    nickname: &RwLock<String>,
+    https_port: &RwLock<u16>,
+    ephemeral_id: &str,
+    store: &StateStore,
+) {
+    let mode = *visibility.read().unwrap();
+    let nick = nickname.read().unwrap().clone();
+    let hp = *https_port.read().unwrap();
+    let peers = store.list_paired_peers().unwrap_or_default();
+    let now = now_unix_secs();
+
+    let Some(beacon) = build_beacon(mode, ephemeral_id, &nick, hp, &peers, now) else {
+        return;
+    };
+    let Ok(payload) = serde_json::to_vec(&beacon) else {
+        return;
+    };
+
+    let target_mcast = SocketAddr::V4(SocketAddrV4::new(multicast_addr, discovery_port));
+    let target_bcast = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::BROADCAST, discovery_port));
+
+    // Default socket send (also covers sandbox/loopback tests).
+    let _ = udp.send_to(&payload, target_mcast).await;
+    let _ = udp.send_to(&payload, target_bcast).await;
+
+    // Multi-NIC send: explicitly emit multicast + directed subnet broadcast on EVERY active IPv4 NIC.
+    let ifaces = enumerate_local_ipv4_interfaces();
+    for iface in ifaces.into_iter().take(16) {
+        let Ok(sock) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) else {
+            continue;
+        };
+        let _ = sock.set_broadcast(true);
+        if sock
+            .bind(&SocketAddr::V4(SocketAddrV4::new(iface.ip, 0)).into())
+            .is_err()
+        {
+            continue;
+        }
+        let _ = sock.set_multicast_if_v4(&iface.ip);
+        let _ = sock.set_multicast_ttl_v4(2);
+        let _ = sock.send_to(&payload, &target_mcast.into());
+        if let Some(subnet_bcast) = iface.broadcast {
+            let subnet_target = SocketAddr::V4(SocketAddrV4::new(subnet_bcast, discovery_port));
+            let _ = sock.send_to(&payload, &subnet_target.into());
+        }
+        let _ = sock.send_to(&payload, &target_bcast.into());
+    }
+}
+
+fn bind_reusable_udp(
+    port: u16,
+    multicast_addr: Ipv4Addr,
+) -> Result<(std::net::UdpSocket, HashSet<Ipv4Addr>)> {
     let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_reuse_address(true)?;
     #[cfg(unix)]
@@ -367,14 +613,24 @@ fn bind_reusable_udp(port: u16, multicast_addr: Ipv4Addr) -> Result<std::net::Ud
     }
     let _ = sock.set_broadcast(true);
     sock.bind(&SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)).into())?;
+
+    let mut joined = HashSet::new();
+    let ifaces = enumerate_local_ipv4_interfaces();
+    for iface in &ifaces {
+        if sock.join_multicast_v4(&multicast_addr, &iface.ip).is_ok() {
+            joined.insert(iface.ip);
+        }
+    }
+    // Also join on default route / localhost fallback so single-host & sandbox tests always work.
     if sock
         .join_multicast_v4(&multicast_addr, &Ipv4Addr::UNSPECIFIED)
         .is_err()
+        && joined.is_empty()
     {
         let _ = sock.join_multicast_v4(&multicast_addr, &Ipv4Addr::LOCALHOST);
         let _ = sock.set_multicast_if_v4(&Ipv4Addr::LOCALHOST);
     }
     let _ = sock.set_multicast_loop_v4(true);
     sock.set_nonblocking(true)?;
-    Ok(sock.into())
+    Ok((sock.into(), joined))
 }

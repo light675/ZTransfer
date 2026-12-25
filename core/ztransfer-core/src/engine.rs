@@ -79,6 +79,8 @@ pub struct EngineStateSnapshot {
     pub listen_port: u16,
     pub receive_dir: String,
     pub free_space_bytes: u64,
+    #[serde(default)]
+    pub discovery_warning: Option<String>,
     pub nearby_devices: Vec<DiscoveredDevice>,
     pub trusted_peers: Vec<TrustedPeerView>,
     pub pending_pairings: Vec<PendingPairingView>,
@@ -109,12 +111,18 @@ impl ZTransferEngine {
         initial_nickname: String,
         discovery_port: u16,
     ) -> Result<Self> {
-        std::fs::create_dir_all(&data_dir)?;
-        std::fs::create_dir_all(&receive_dir)?;
+        std::fs::create_dir_all(&data_dir).map_err(|e| {
+            CoreError::Transport(format!("[step=mkdir_data] {}: {e}", data_dir.display()))
+        })?;
+        std::fs::create_dir_all(&receive_dir).map_err(|e| {
+            CoreError::Transport(format!("[step=mkdir_recv] {}: {e}", receive_dir.display()))
+        })?;
 
         let identity =
-            DeviceIdentity::load_or_generate(&data_dir.join("identity.json"), &initial_nickname)?;
-        let store = StateStore::open(&data_dir.join("state.db"))?;
+            DeviceIdentity::load_or_generate(&data_dir.join("identity.json"), &initial_nickname)
+                .map_err(|e| CoreError::Transport(format!("[step=identity] {e}")))?;
+        let store = StateStore::open(&data_dir.join("state.db"))
+            .map_err(|e| CoreError::Transport(format!("[step=sqlite] {e}")))?;
         let receive_dir_arc = Arc::new(RwLock::new(receive_dir.clone()));
         let nickname_arc = Arc::new(RwLock::new(identity.display_name.clone()));
 
@@ -161,10 +169,11 @@ impl ZTransferEngine {
             accept_policy: policy,
             fault_injector: FaultInjector::none(),
         })
-        .await?;
+        .await
+        .map_err(|e| CoreError::Transport(format!("[step=mtls_server] {e}")))?;
 
         let listen_port = server.local_addr.port();
-        let discovery = LanDiscoveryService::start(
+        let discovery = match LanDiscoveryService::start(
             discovery_port,
             DEFAULT_DISCOVERY_MCAST_ADDR,
             VisibilityMode::Everyone,
@@ -172,7 +181,19 @@ impl ZTransferEngine {
             listen_port,
             store.clone(),
         )
-        .await?;
+        .await
+        {
+            Ok(svc) => svc,
+            Err(err) => {
+                tracing::warn!("LAN discovery UDP bind failed (degraded mode): {err}");
+                LanDiscoveryService::inactive(
+                    VisibilityMode::Everyone,
+                    identity.display_name.clone(),
+                    listen_port,
+                    format!("UDP {discovery_port} 发现服务未启动: {err}"),
+                )
+            }
+        };
 
         Ok(Self {
             identity,
@@ -498,6 +519,7 @@ impl ZTransferEngine {
             listen_port: self.listen_port(),
             receive_dir: recv.to_string_lossy().to_string(),
             free_space_bytes: free,
+            discovery_warning: self.discovery.warning(),
             nearby_devices: self.discovery.list_devices(),
             trusted_peers,
             pending_pairings: self.server.pairing.list_pending(),
