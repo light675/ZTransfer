@@ -9,8 +9,11 @@ use serde::{Deserialize, Serialize};
 /// Custom ZTransfer v1 BLE GATT Service UUID.
 pub const ZTRANSFER_BLE_SERVICE_UUID: &str = "7a540001-5a54-4652-8000-00805f9b34fb";
 
-/// GATT characteristic for authenticated pairing bootstrap exchange.
+/// GATT characteristic for authenticated pairing bootstrap & direct-link handshake exchange.
 pub const ZTRANSFER_BLE_PAIRING_CHAR_UUID: &str = "7a540002-5a54-4652-8000-00805f9b34fb";
+
+/// GATT characteristic (READ) for visibility-filtered BLE device info & rotating trust tags.
+pub const ZTRANSFER_BLE_INFO_CHAR_UUID: &str = "7a540003-5a54-4652-8000-00805f9b34fb";
 
 /// Exact length of privacy-preserving BLE advertisement service data.
 pub const BLE_ADV_PAYLOAD_LEN: usize = 12;

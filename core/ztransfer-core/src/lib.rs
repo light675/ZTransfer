@@ -5,6 +5,7 @@ pub mod ble;
 pub mod client;
 pub mod compression;
 pub mod crypto;
+pub mod direct_link;
 pub mod discovery;
 pub mod engine;
 pub mod error;

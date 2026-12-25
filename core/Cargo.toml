@@ -24,6 +24,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
 rand = "0.8"
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
+ring = "0.17"
 rusqlite = { version = "0.32", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1.10"

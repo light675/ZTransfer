@@ -4,12 +4,14 @@
 /**
  * Strictly typed ArkTS bridge to `libztransfer_napi.so` (shared Rust core).
  * Runs LAN discovery, 3-tier visibility, SPAKE2 6-digit PIN pairing, mTLS 1.3,
- * 3-tier adaptive Zstd compression, and SQLite WAL resume natively off the UI thread.
+ * 3-tier adaptive Zstd compression, SQLite WAL resume, and encrypted BLE Direct-Link
+ * rendezvous natively off the UI thread.
  */
 import ztransferNative from 'libztransfer_napi.so';
 import { fileIo as fs, fileUri } from '@kit.CoreFileKit';
 
 export type VisibilityMode = 'everyone' | 'trusted_only' | 'invisible';
+export type DirectApRole = 'initiator_hosts' | 'receiver_hosts';
 
 export interface DiscoveredDevice {
   id: string;
@@ -19,6 +21,64 @@ export interface DiscoveredDevice {
   trusted: boolean;
   trusted_fingerprint?: string;
   last_seen_unix: number;
+}
+
+export interface BleDeviceInfo {
+  v: number;
+  ephemeral_id: string;
+  mode: VisibilityMode;
+  nickname?: string;
+  can_host_ap: boolean;
+  can_join_ap: boolean;
+  https_port: number;
+  trust_tags: string[];
+}
+
+export interface BleDiscoveredPeer {
+  id: string;
+  ble_address: string;
+  nickname: string;
+  rssi_dbm: number;
+  trusted: boolean;
+  trusted_fingerprint?: string;
+  can_host_ap: boolean;
+  can_join_ap: boolean;
+  https_port: number;
+  last_seen_unix: number;
+}
+
+export interface DirectApCredentials {
+  role: DirectApRole;
+  ssid: string;
+  passphrase: string;
+  host_ip: string;
+  https_port: number;
+  sender_fingerprint: string;
+  expires_at_unix: number;
+}
+
+export interface TempApIdentity {
+  ssid: string;
+  passphrase: string;
+}
+
+export interface BleStartPinOfferResult {
+  session_id: string;
+  pin_display: string;
+  packet: Record<string, Object>;
+}
+
+export interface DirectLinkActionResult {
+  action: string;
+  session_id?: string;
+  peer_fingerprint?: string;
+  peer_nickname?: string;
+  reason?: string;
+  initiator_can_host_ap?: boolean;
+  packet?: Record<string, Object>;
+  reply_packet?: Record<string, Object>;
+  creds?: DirectApCredentials;
+  pending?: PendingPairingView;
 }
 
 export interface TrustedPeerView {
@@ -83,6 +143,7 @@ export interface EngineStateSnapshot {
   free_space_bytes: number;
   discovery_warning?: string;
   nearby_devices: DiscoveredDevice[];
+  ble_peers: BleDiscoveredPeer[];
   trusted_peers: TrustedPeerView[];
   pending_pairings: PendingPairingView[];
   pending_incoming_transfers: PendingIncomingTransferView[];
@@ -132,6 +193,59 @@ interface BatchIdResult {
   batch_id: string;
 }
 
+interface SetReceiveDirResult {
+  receive_dir: string;
+  free_space_bytes: number;
+}
+
+interface BleLocalInfoPayload {
+  can_host_ap: boolean;
+  can_join_ap: boolean;
+}
+
+interface BleEvalPeerPayload {
+  info: BleDeviceInfo;
+  ble_address: string;
+  rssi_dbm: number;
+}
+
+interface BleBuildCredsPayload {
+  role: DirectApRole;
+  ssid: string;
+  passphrase: string;
+  host_ip: string;
+}
+
+interface BleTrustedOfferPayload {
+  trusted_peer_fp: string;
+  hosted_creds?: DirectApCredentials;
+}
+
+interface BleStartPinOfferPayload {
+  target_nickname: string;
+  summary: string;
+  file_count: number;
+  total_bytes: number;
+  hosted_creds?: DirectApCredentials;
+  trust_long_term: boolean;
+}
+
+interface BleSubmitPinPayload {
+  session_id: string;
+  pin: string;
+  trust_long_term: boolean;
+  role_swap_creds?: DirectApCredentials;
+}
+
+interface BleRoleSwapReplyPayload {
+  session_id: string;
+  hosted_creds: DirectApCredentials;
+}
+
+interface NeedsRoleSwapResult {
+  needs_role_swap: boolean;
+}
+
 function callNative<T>(command: string, payloadJson: string): T {
   if (!ztransferNative || typeof ztransferNative.invoke !== 'function') {
     throw new Error(
@@ -169,6 +283,10 @@ export class NativeZTransferBridge {
 
   setNickname(nickname: string): void {
     callNative<Object>('set_nickname', nickname);
+  }
+
+  setReceiveDir(dirPath: string): SetReceiveDirResult {
+    return callNative<SetReceiveDirResult>('set_receive_dir', dirPath);
   }
 
   submitPairingPin(sessionId: string, pin: string, trustLongTerm: boolean): void {
@@ -226,6 +344,101 @@ export class NativeZTransferBridge {
 
   cancelTransfer(transferId: string): void {
     callNative<Object>('cancel_transfer', transferId);
+  }
+
+  bleLocalInfo(canHostAp: boolean, canJoinAp: boolean): BleDeviceInfo | undefined {
+    const payload: BleLocalInfoPayload = {
+      can_host_ap: canHostAp,
+      can_join_ap: canJoinAp
+    };
+    const res = callNative<BleDeviceInfo | null>('ble_local_info', JSON.stringify(payload));
+    return res ?? undefined;
+  }
+
+  bleEvaluatePeer(info: BleDeviceInfo, bleAddress: string, rssiDbm: number): BleDiscoveredPeer | undefined {
+    const payload: BleEvalPeerPayload = {
+      info: info,
+      ble_address: bleAddress,
+      rssi_dbm: rssiDbm
+    };
+    const res = callNative<BleDiscoveredPeer | null>('ble_evaluate_peer', JSON.stringify(payload));
+    return res ?? undefined;
+  }
+
+  bleGenerateApIdentity(): TempApIdentity {
+    return callNative<TempApIdentity>('ble_generate_ap_identity', '{}');
+  }
+
+  bleBuildTempCreds(role: DirectApRole, ssid: string, passphrase: string, hostIp: string): DirectApCredentials {
+    const payload: BleBuildCredsPayload = {
+      role: role,
+      ssid: ssid,
+      passphrase: passphrase,
+      host_ip: hostIp
+    };
+    return callNative<DirectApCredentials>('ble_build_temp_creds', JSON.stringify(payload));
+  }
+
+  bleCreateTrustedOffer(
+    trustedPeerFp: string,
+    hostedCreds: DirectApCredentials | undefined
+  ): Record<string, Object> {
+    const payload: BleTrustedOfferPayload = {
+      trusted_peer_fp: trustedPeerFp,
+      hosted_creds: hostedCreds
+    };
+    return callNative<Record<string, Object>>('ble_create_trusted_offer', JSON.stringify(payload));
+  }
+
+  bleStartPinOffer(
+    targetNickname: string,
+    summary: string,
+    fileCount: number,
+    totalBytes: number,
+    hostedCreds: DirectApCredentials | undefined,
+    trustLongTerm: boolean
+  ): BleStartPinOfferResult {
+    const payload: BleStartPinOfferPayload = {
+      target_nickname: targetNickname,
+      summary: summary,
+      file_count: fileCount,
+      total_bytes: totalBytes,
+      hosted_creds: hostedCreds,
+      trust_long_term: trustLongTerm
+    };
+    return callNative<BleStartPinOfferResult>('ble_start_pin_offer', JSON.stringify(payload));
+  }
+
+  bleSubmitReceiverPin(
+    sessionId: string,
+    pin: string,
+    trustLongTerm: boolean,
+    roleSwapCreds: DirectApCredentials | undefined
+  ): Record<string, Object> {
+    const payload: BleSubmitPinPayload = {
+      session_id: sessionId,
+      pin: pin,
+      trust_long_term: trustLongTerm,
+      role_swap_creds: roleSwapCreds
+    };
+    return callNative<Record<string, Object>>('ble_submit_receiver_pin', JSON.stringify(payload));
+  }
+
+  bleBuildRoleSwapReply(sessionId: string, hostedCreds: DirectApCredentials): Record<string, Object> {
+    const payload: BleRoleSwapReplyPayload = {
+      session_id: sessionId,
+      hosted_creds: hostedCreds
+    };
+    return callNative<Record<string, Object>>('ble_build_role_swap_reply', JSON.stringify(payload));
+  }
+
+  bleHandlePacket(packetJson: string): DirectLinkActionResult {
+    return callNative<DirectLinkActionResult>('ble_handle_packet', packetJson);
+  }
+
+  bleNeedsRoleSwap(sessionId: string): boolean {
+    const res = callNative<NeedsRoleSwapResult>('ble_needs_role_swap', sessionId);
+    return res.needs_role_swap;
   }
 }
 

@@ -9,6 +9,11 @@ use crate::client::{
 };
 use crate::compression::scan_transfer_inputs;
 use crate::crypto::{now_unix_secs, DeviceIdentity};
+use crate::direct_link::{
+    build_ble_device_info, evaluate_ble_peer, generate_temp_ap_identity, BleDeviceInfo,
+    BleDiscoveredPeer, DirectApCredentials, DirectApRole, DirectLinkAction, DirectLinkCoordinator,
+    DirectLinkPacket,
+};
 use crate::discovery::{
     DiscoveredDevice, LanDiscoveryService, VisibilityMode, DEFAULT_DISCOVERY_MCAST_ADDR,
 };
@@ -82,6 +87,8 @@ pub struct EngineStateSnapshot {
     #[serde(default)]
     pub discovery_warning: Option<String>,
     pub nearby_devices: Vec<DiscoveredDevice>,
+    #[serde(default)]
+    pub ble_peers: Vec<BleDiscoveredPeer>,
     pub trusted_peers: Vec<TrustedPeerView>,
     pub pending_pairings: Vec<PendingPairingView>,
     pub pending_incoming_transfers: Vec<PendingIncomingTransferView>,
@@ -96,6 +103,7 @@ pub struct ZTransferEngine {
     nickname: Arc<RwLock<String>>,
     server: RunningServer,
     discovery: LanDiscoveryService,
+    pub direct_link: DirectLinkCoordinator,
     approved_manifests: Arc<Mutex<HashMap<String, bool>>>,
     pending_incoming: Arc<Mutex<Vec<PendingIncomingTransferView>>>,
     active_outbound_pin: Arc<Mutex<Option<ActiveOutboundPin>>>,
@@ -195,6 +203,8 @@ impl ZTransferEngine {
             }
         };
 
+        let direct_link = DirectLinkCoordinator::new(store.clone());
+
         Ok(Self {
             identity,
             store,
@@ -202,6 +212,7 @@ impl ZTransferEngine {
             nickname: nickname_arc,
             server,
             discovery,
+            direct_link,
             approved_manifests,
             pending_incoming,
             active_outbound_pin: Arc::new(Mutex::new(None)),
@@ -276,6 +287,150 @@ impl ZTransferEngine {
 
     pub fn revoke_peer(&self, fingerprint: &str) -> Result<bool> {
         self.store.revoke_peer(fingerprint)
+    }
+
+    pub fn ble_local_info(&self, can_host_ap: bool, can_join_ap: bool) -> Option<BleDeviceInfo> {
+        let peers = self.store.list_paired_peers().unwrap_or_default();
+        let nick = self.nickname.read().unwrap().clone();
+        build_ble_device_info(
+            self.discovery.visibility(),
+            self.discovery.ephemeral_id(),
+            &nick,
+            can_host_ap,
+            can_join_ap,
+            self.listen_port(),
+            &peers,
+            now_unix_secs(),
+        )
+    }
+
+    pub fn ble_evaluate_and_record_peer(
+        &self,
+        info: &BleDeviceInfo,
+        ble_address: &str,
+        rssi_dbm: i16,
+    ) -> Option<BleDiscoveredPeer> {
+        let peers = self.store.list_paired_peers().unwrap_or_default();
+        let evaluated = evaluate_ble_peer(
+            info,
+            ble_address,
+            rssi_dbm,
+            self.discovery.ephemeral_id(),
+            &peers,
+            now_unix_secs(),
+        )?;
+        self.direct_link.upsert_ble_peer(evaluated.clone());
+        Some(evaluated)
+    }
+
+    pub fn ble_generate_temp_ap_credentials(
+        &self,
+        role: DirectApRole,
+        host_ip: String,
+    ) -> DirectApCredentials {
+        let (ssid, passphrase) = generate_temp_ap_identity();
+        self.direct_link.build_temp_creds(
+            role,
+            ssid,
+            passphrase,
+            host_ip,
+            self.listen_port(),
+            self.identity.fingerprint.clone(),
+        )
+    }
+
+    pub fn ble_build_temp_ap_credentials(
+        &self,
+        role: DirectApRole,
+        ssid: String,
+        passphrase: String,
+        host_ip: String,
+    ) -> DirectApCredentials {
+        self.direct_link.build_temp_creds(
+            role,
+            ssid,
+            passphrase,
+            host_ip,
+            self.listen_port(),
+            self.identity.fingerprint.clone(),
+        )
+    }
+
+    pub fn ble_create_trusted_offer(
+        &self,
+        trusted_peer_fp: &str,
+        hosted_creds: Option<DirectApCredentials>,
+    ) -> Result<DirectLinkPacket> {
+        self.direct_link
+            .create_trusted_offer(trusted_peer_fp, hosted_creds)
+    }
+
+    pub fn ble_start_pin_offer(
+        &self,
+        target_nickname: String,
+        summary: String,
+        file_count: u64,
+        total_bytes: u64,
+        hosted_creds: Option<DirectApCredentials>,
+        trust_long_term: bool,
+    ) -> Result<(String, String, DirectLinkPacket)> {
+        let nick = self.nickname.read().unwrap().clone();
+        let preview = TransferPreview {
+            summary,
+            file_count,
+            total_bytes,
+        };
+        let (sid, pin_disp, pkt) = self.direct_link.start_pin_offer(
+            &nick,
+            &self.identity.fingerprint,
+            preview,
+            hosted_creds,
+            trust_long_term,
+            None,
+        )?;
+        *self.active_outbound_pin.lock().unwrap() = Some(ActiveOutboundPin {
+            session_id: sid.clone(),
+            pin_display: pin_disp.clone(),
+            target_nickname,
+            expires_at_unix: now_unix_secs() + PAIRING_PIN_TTL_SECS,
+            status: "已通过蓝牙发起临时直连，请在接收设备输入此 6 位配对码".into(),
+        });
+        Ok((sid, pin_disp, pkt))
+    }
+
+    pub fn ble_clear_outbound_pin(&self) {
+        *self.active_outbound_pin.lock().unwrap() = None;
+    }
+
+    pub fn ble_submit_receiver_pin(
+        &self,
+        session_id: &str,
+        pin: &str,
+        trust_long_term: bool,
+        role_swap_creds: Option<DirectApCredentials>,
+    ) -> Result<DirectLinkPacket> {
+        let nick = self.nickname.read().unwrap().clone();
+        self.direct_link.submit_receiver_ble_pin(
+            session_id,
+            pin,
+            &nick,
+            &self.identity.fingerprint,
+            trust_long_term,
+            role_swap_creds,
+        )
+    }
+
+    pub fn ble_handle_packet(&self, packet: DirectLinkPacket) -> Result<DirectLinkAction> {
+        let action = self.direct_link.handle_incoming_packet(packet)?;
+        if matches!(
+            action,
+            DirectLinkAction::WaitOnHostedAp { .. }
+                | DirectLinkAction::JoinPeerAp { .. }
+                | DirectLinkAction::Failed { .. }
+        ) {
+            *self.active_outbound_pin.lock().unwrap() = None;
+        }
+        Ok(action)
     }
 
     pub fn cancel_transfer(&self, transfer_id: &str) {
@@ -513,6 +668,9 @@ impl ZTransferEngine {
             });
         }
 
+        let mut pending_pairings = self.server.pairing.list_pending();
+        pending_pairings.extend(self.direct_link.list_pending_ble_pairings());
+
         EngineStateSnapshot {
             nickname: self.nickname.read().unwrap().clone(),
             visibility: self.discovery.visibility(),
@@ -521,8 +679,9 @@ impl ZTransferEngine {
             free_space_bytes: free,
             discovery_warning: self.discovery.warning(),
             nearby_devices: self.discovery.list_devices(),
+            ble_peers: self.direct_link.list_ble_peers(),
             trusted_peers,
-            pending_pairings: self.server.pairing.list_pending(),
+            pending_pairings,
             pending_incoming_transfers: self.pending_incoming.lock().unwrap().clone(),
             active_outbound_pin: self.active_outbound_pin.lock().unwrap().clone(),
             transfers,

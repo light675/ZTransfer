@@ -24,8 +24,8 @@ pub const PAIRING_PIN_TTL_SECS: i64 = 120;
 /// Maximum wrong 6-digit PIN attempts before session is permanently locked out.
 pub const PAIRING_MAX_ATTEMPTS: u32 = 5;
 
-const PAKE_ID_INITIATOR: &[u8] = b"ztransfer-pake-initiator-v2";
-const PAKE_ID_RESPONDER: &[u8] = b"ztransfer-pake-responder-v2";
+pub(crate) const PAKE_ID_INITIATOR: &[u8] = b"ztransfer-pake-initiator-v2";
+pub(crate) const PAKE_ID_RESPONDER: &[u8] = b"ztransfer-pake-responder-v2";
 
 /// Generate a cryptographically random 6-digit numeric PIN (`"000000"`..`"999999"`).
 pub fn generate_6_digit_pin() -> String {
@@ -60,7 +60,7 @@ pub fn validate_pin(raw: &str) -> Result<String> {
 
 /// Compute confirmation MAC binding SPAKE2 shared secret, session ID, both TLS cert
 /// fingerprints, and both PAKE public messages.
-fn compute_confirmation_mac(
+pub(crate) fn compute_confirmation_mac(
     label: &[u8],
     shared_key: &[u8],
     session_id: &str,

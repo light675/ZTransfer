@@ -4,7 +4,19 @@
 import { common } from '@kit.AbilityKit';
 import { pickFilesToSend, PickedFile } from '../storage/FileChunker';
 import {
+  acquirePublicDownloadDir,
+  classifyStandaloneMedia,
+  PendingMediaItem,
+  saveSingleMediaViaSaveButton,
+  saveStandaloneMediaBatchViaDialog
+} from '../storage/StorageRouter';
+import {
+  ActiveDirectNetworkStatus,
+  DirectLinkManager
+} from '../network/DirectLinkManager';
+import {
   ActiveOutboundPin,
+  BleDiscoveredPeer,
   DiscoveredDevice,
   EngineStateSnapshot,
   LiveTransferView,
@@ -24,6 +36,7 @@ struct Index {
   @State nickname: string = '我的鸿蒙手机';
   @State visibilityMode: VisibilityMode = 'everyone';
   @State nearbyDevices: DiscoveredDevice[] = [];
+  @State blePeers: BleDiscoveredPeer[] = [];
   @State trustedPeers: TrustedPeerView[] = [];
   @State pendingPairings: PendingPairingView[] = [];
   @State pendingIncoming: PendingIncomingTransferView[] = [];
@@ -34,13 +47,29 @@ struct Index {
   @State pinInput: string = '';
   @State pinTrustLongTerm: boolean = true;
   @State showTrustedPanel: boolean = false;
+  @State publicDownloadReady: boolean = false;
+  @State receiveDirLabel: string = '正在初始化存储目录...';
+  @State directNetStatus: ActiveDirectNetworkStatus = {
+    active: false,
+    role: 'none',
+    ssid: '',
+    peerNickname: '',
+    detail: ''
+  };
+  @State savedGalleryIds: string[] = [];
   @State initError: string = '';
   @State discoveryWarning: string = '';
   @State toastMessage: string = '正在初始化本地加密直传引擎...';
 
   private bridge: NativeZTransferBridge = new NativeZTransferBridge();
+  private directLink: DirectLinkManager | undefined = undefined;
   private pollTimerId: number = -1;
   private cacheDir: string = '';
+  private promptedMediaIds: Set<string> = new Set<string>();
+  private mediaDialogBusy: boolean = false;
+  private pendingBleSendPaths: string[] = [];
+  private pendingBlePeerFp: string = '';
+  private pendingBlePeerNick: string = '';
 
   aboutToAppear(): void {
     this.initEngine();
@@ -51,6 +80,9 @@ struct Index {
     if (this.pollTimerId >= 0) {
       clearInterval(this.pollTimerId);
       this.pollTimerId = -1;
+    }
+    if (this.directLink) {
+      this.directLink.stop();
     }
   }
 
@@ -67,12 +99,30 @@ struct Index {
       const recvDir = `${filesDir}/ZTransferReceived`;
       const snap = this.bridge.initNode(dataDir, recvDir, this.nickname);
       this.applySnapshot(snap);
-      this.toastMessage = '就绪 · 局域网端到端 mTLS 1.3 加密直传';
+      this.receiveDirLabel = '应用沙箱（点击右侧按钮切换至文件管理 Download 目录）';
+      this.toastMessage = '就绪 · 局域网 + 蓝牙临时直连 mTLS 1.3 加密传输';
+
+      if (!this.directLink) {
+        this.directLink = new DirectLinkManager(
+          this.bridge,
+          (status: ActiveDirectNetworkStatus, toast?: string) => {
+            this.directNetStatus = status;
+            if (toast) {
+              this.toastMessage = toast;
+            }
+          }
+        );
+        this.directLink.start(ctx, this.visibilityMode);
+      }
+
       if (this.pollTimerId < 0) {
         this.pollTimerId = setInterval(() => {
           this.refreshState();
         }, 1000);
       }
+
+      // Automatically link system File Manager Download/<bundleName>/ folder (no restricted perms)
+      this.linkPublicDownloadFolder(false);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.initError = msg;
@@ -80,10 +130,31 @@ struct Index {
     }
   }
 
+  private async linkPublicDownloadFolder(showToast: boolean): Promise<void> {
+    try {
+      const ctx = getContext(this) as common.UIAbilityContext;
+      const publicPath = await acquirePublicDownloadDir(ctx);
+      if (publicPath) {
+        this.bridge.setReceiveDir(publicPath);
+        this.publicDownloadReady = true;
+        this.receiveDirLabel = '文件管理 → Download → org.ztransfer.harmony（单张图片/视频自动存相册 ZTransfer）';
+        if (showToast) {
+          this.toastMessage = '已连接系统「文件管理 → Download」专属文件夹';
+        }
+      }
+    } catch (err) {
+      if (showToast) {
+        this.toastMessage = `连接下载目录失败：${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+  }
+
   private refreshState(): void {
     try {
       const snap = this.bridge.getState();
       this.applySnapshot(snap);
+      this.checkAndRouteCompletedMedia(snap.transfers);
+      this.maybeTriggerQueuedBleSend(snap.nearby_devices);
     } catch {
       // Ignore transient poll errors before init completes.
     }
@@ -93,11 +164,101 @@ struct Index {
     this.visibilityMode = snap.visibility;
     this.discoveryWarning = snap.discovery_warning ?? '';
     this.nearbyDevices = snap.nearby_devices;
+    this.blePeers = snap.ble_peers ?? [];
     this.trustedPeers = snap.trusted_peers;
     this.pendingPairings = snap.pending_pairings;
     this.pendingIncoming = snap.pending_incoming_transfers;
     this.activeOutboundPin = snap.active_outbound_pin;
     this.transfers = snap.transfers;
+  }
+
+  /**
+   * When HarmonyOS hosted a temporary P2P group for a BLE-initiated send and the peer
+   * joins the temporary Wi-Fi subnet, LAN discovery spots the peer immediately and starts
+   * the queued mTLS 1.3 upload automatically!
+   */
+  private maybeTriggerQueuedBleSend(devices: DiscoveredDevice[]): void {
+    if (this.pendingBleSendPaths.length === 0) {
+      return;
+    }
+    const target = devices.find(
+      (d: DiscoveredDevice) =>
+        (this.pendingBlePeerFp.length > 0 && d.trusted_fingerprint === this.pendingBlePeerFp) ||
+        d.nickname === this.pendingBlePeerNick
+    );
+    if (!target) {
+      return;
+    }
+    const paths = [...this.pendingBleSendPaths];
+    this.pendingBleSendPaths = [];
+    try {
+      this.bridge.startSendPaths(
+        target.host,
+        target.port,
+        target.nickname,
+        target.trusted_fingerprint,
+        paths,
+        this.trustAfterPair
+      );
+      this.toastMessage = `对端已接入临时直连热点，正在加密传输给「${target.nickname}」...`;
+    } catch (err) {
+      this.toastMessage = `临时直连发送启动失败：${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
+  /**
+   * Option A smart media router:
+   * Automatically routes completed standalone images/videos (not inside folder transfers)
+   * into HarmonyOS Gallery -> 来源相册 -> ZTransfer via `showAssetsCreationDialog`.
+   */
+  private checkAndRouteCompletedMedia(transfers: LiveTransferView[]): void {
+    if (this.mediaDialogBusy) {
+      return;
+    }
+    const batch: PendingMediaItem[] = [];
+    for (let i = 0; i < transfers.length; i++) {
+      const tx = transfers[i];
+      if (
+        tx.direction !== 'receive' ||
+        tx.status !== 'completed' ||
+        !tx.final_path ||
+        this.promptedMediaIds.has(tx.transfer_id) ||
+        this.savedGalleryIds.includes(tx.transfer_id)
+      ) {
+        continue;
+      }
+      const media = classifyStandaloneMedia(tx.title);
+      if (media) {
+        this.promptedMediaIds.add(tx.transfer_id);
+        batch.push({
+          transferId: tx.transfer_id,
+          relativePath: tx.title,
+          localPath: tx.final_path,
+          media: media
+        });
+      }
+    }
+    if (batch.length === 0) {
+      return;
+    }
+
+    this.mediaDialogBusy = true;
+    const ctx = getContext(this) as common.UIAbilityContext;
+    saveStandaloneMediaBatchViaDialog(ctx, batch)
+      .then((saved: string[]) => {
+        if (saved.length > 0) {
+          this.savedGalleryIds = [...this.savedGalleryIds, ...saved];
+          this.toastMessage = `已将 ${saved.length} 个图片/视频保存至系统相册（来源相册：ZTransfer）`;
+        } else {
+          this.toastMessage = '已取消保存至相册，文件已安全保留在文件管理 Download 目录';
+        }
+      })
+      .catch((err: Object) => {
+        this.toastMessage = `写入相册失败（文件已保留在下载目录）：${String(err)}`;
+      })
+      .finally(() => {
+        this.mediaDialogBusy = false;
+      });
   }
 
   private onSharedUrisUpdated(): void {
@@ -146,6 +307,33 @@ struct Index {
     }
   }
 
+  private async sendToBlePeer(peer: BleDiscoveredPeer): Promise<void> {
+    if (this.selectedFiles.length === 0) {
+      this.toastMessage = '请先选择文件或从相册/文件管理器分享进来';
+      return;
+    }
+    if (!this.directLink) {
+      this.toastMessage = '蓝牙直连服务未就绪';
+      return;
+    }
+    try {
+      const uris: string[] = this.selectedFiles.map((f: PickedFile) => f.uri);
+      const localPaths = await resolveUrisToSendablePaths(this.cacheDir, uris);
+      const summary = this.selectedFiles.length === 1
+        ? this.selectedFiles[0].fileName
+        : `${this.selectedFiles.length} 个文件`;
+      this.pendingBleSendPaths = localPaths;
+      this.pendingBlePeerFp = peer.trusted_fingerprint ?? '';
+      this.pendingBlePeerNick = peer.nickname;
+      await this.directLink.initiateBleDirectSend(peer, localPaths, summary, this.trustAfterPair);
+      this.selectedFiles = [];
+      this.refreshState();
+    } catch (err) {
+      this.pendingBleSendPaths = [];
+      this.toastMessage = `蓝牙临时组网失败：${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
   private formatBytes(bytes: number): string {
     const units = ['B', 'KiB', 'MiB', 'GiB'];
     let i = 0;
@@ -155,6 +343,18 @@ struct Index {
       i++;
     }
     return `${val.toFixed(i === 0 ? 0 : 2)} ${units[i]}`;
+  }
+
+  private isPendingManualGallerySave(tx: LiveTransferView): boolean {
+    if (
+      tx.direction !== 'receive' ||
+      tx.status !== 'completed' ||
+      !tx.final_path ||
+      this.savedGalleryIds.includes(tx.transfer_id)
+    ) {
+      return false;
+    }
+    return classifyStandaloneMedia(tx.title) !== undefined;
   }
 
   build() {
@@ -205,6 +405,9 @@ struct Index {
                 try {
                   this.bridge.setVisibility('everyone');
                   this.visibilityMode = 'everyone';
+                  if (this.directLink) {
+                    this.directLink.updateVisibilityAdvertising('everyone');
+                  }
                   this.toastMessage = '可见性：所有人可见';
                 } catch (e) {
                   this.toastMessage = `切换可见性失败：${e instanceof Error ? e.message : String(e)}`;
@@ -218,6 +421,9 @@ struct Index {
                 try {
                   this.bridge.setVisibility('trusted_only');
                   this.visibilityMode = 'trusted_only';
+                  if (this.directLink) {
+                    this.directLink.updateVisibilityAdvertising('trusted_only');
+                  }
                   this.toastMessage = '可见性：仅已信任设备可见';
                 } catch (e) {
                   this.toastMessage = `切换可见性失败：${e instanceof Error ? e.message : String(e)}`;
@@ -231,11 +437,30 @@ struct Index {
                 try {
                   this.bridge.setVisibility('invisible');
                   this.visibilityMode = 'invisible';
+                  if (this.directLink) {
+                    this.directLink.updateVisibilityAdvertising('invisible');
+                  }
                   this.toastMessage = '可见性：不可见（仍可主动发送）';
                 } catch (e) {
                   this.toastMessage = `切换可见性失败：${e instanceof Error ? e.message : String(e)}`;
                 }
               })
+          }
+          .width('100%')
+
+          Row({ space: 8 }) {
+            Text(this.receiveDirLabel)
+              .fontSize(11)
+              .fontColor(this.publicDownloadReady ? '#56D364' : '#8B9BB0')
+              .layoutWeight(1)
+            if (!this.publicDownloadReady) {
+              Button('连接下载目录')
+                .fontSize(11)
+                .backgroundColor('#1C2531')
+                .onClick(() => {
+                  this.linkPublicDownloadFolder(true);
+                })
+            }
           }
           .width('100%')
         }
@@ -282,7 +507,38 @@ struct Index {
           .backgroundColor('#2E2614')
         }
 
-        // Active Outbound 6-Digit PIN Card (Initiator)
+        // Active temporary Wi-Fi Direct / P2P network banner
+        if (this.directNetStatus.active) {
+          Row({ space: 8 }) {
+            Column({ space: 3 }) {
+              Text('无局域网临时直连已激活')
+                .fontSize(13)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#56D364')
+              Text(this.directNetStatus.detail)
+                .fontSize(11)
+                .fontColor('#D0E6D5')
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start)
+
+            Button('关闭直连')
+              .fontSize(12)
+              .backgroundColor('#3A1D1F')
+              .fontColor('#FF7B72')
+              .onClick(() => {
+                if (this.directLink) {
+                  this.directLink.teardownTemporaryNetwork();
+                }
+              })
+          }
+          .width('100%')
+          .padding(12)
+          .borderRadius(12)
+          .backgroundColor('#132A1B')
+        }
+
+        // Active Outbound 6-Digit PIN Card (Initiator - both LAN and BLE)
         if (this.activeOutboundPin) {
           Column({ space: 6 }) {
             Text(`请在「${this.activeOutboundPin.target_nickname}」输入 6 位配对码`)
@@ -306,10 +562,10 @@ struct Index {
           .backgroundColor('#17263A')
         }
 
-        // Incoming 6-Digit PIN Entry Prompts (Receiver)
+        // Incoming 6-Digit PIN Entry Prompts (Receiver - unified LAN + BLE)
         ForEach(this.pendingPairings, (p: PendingPairingView) => {
           Column({ space: 8 }) {
-            Text(`「${p.initiator_nickname}」请求连接：${p.preview.summary || '文件'} (${this.formatBytes(p.preview.total_bytes)})`)
+            Text(`${p.session_id.startsWith('ble-') ? '[蓝牙直连] ' : ''}「${p.initiator_nickname}」请求连接：${p.preview.summary || '文件'} (${this.formatBytes(p.preview.total_bytes)})`)
               .fontSize(14)
               .fontWeight(FontWeight.Medium)
               .fontColor('#EEF3F8')
@@ -334,21 +590,29 @@ struct Index {
               Button('确认连接')
                 .layoutWeight(1)
                 .backgroundColor('#2F81F7')
-                .onClick(() => {
+                .onClick(async () => {
                   try {
-                    this.bridge.submitPairingPin(p.session_id, this.pinInput, this.pinTrustLongTerm);
+                    if (p.session_id.startsWith('ble-') && this.directLink) {
+                      await this.directLink.submitIncomingBlePin(p.session_id, this.pinInput, this.pinTrustLongTerm);
+                    } else {
+                      this.bridge.submitPairingPin(p.session_id, this.pinInput, this.pinTrustLongTerm);
+                    }
                     this.pinInput = '';
-                    this.toastMessage = '已提交 6 位配对码，正在完成核验...';
+                    this.toastMessage = '已提交 6 位配对码，正在完成加密核验...';
                     this.refreshState();
                   } catch (e) {
-                    this.toastMessage = `配对码校验失败：${String(e)}`;
+                    this.toastMessage = `配对码校验失败：${e instanceof Error ? e.message : String(e)}`;
                   }
                 })
               Button('拒绝')
                 .backgroundColor('#3A1D1F')
                 .fontColor('#FF7B72')
                 .onClick(() => {
-                  this.bridge.rejectPairing(p.session_id);
+                  try {
+                    this.bridge.rejectPairing(p.session_id);
+                  } catch {
+                    // Ignore
+                  }
                   this.toastMessage = '已拒绝配对请求';
                   this.refreshState();
                 })
@@ -501,15 +765,15 @@ struct Index {
         .borderRadius(12)
         .backgroundColor('#161D26')
 
-        // Nearby Devices (Auto-Discovered)
+        // Nearby Devices (LAN + Bluetooth Direct-Link)
         Column({ space: 8 }) {
-          Text('附近设备（点击即可发送）')
+          Text('附近设备（局域网自动发现）')
             .fontSize(14)
             .fontWeight(FontWeight.Medium)
             .fontColor('#EEF3F8')
             .width('100%')
           if (this.nearbyDevices.length === 0) {
-            Text('正在局域网搜索附近设备...')
+            Text('正在局域网搜索附近设备（校园网隔离时请使用下方蓝牙临时直连）...')
               .fontSize(12)
               .fontColor('#8B9BB0')
               .width('100%')
@@ -521,7 +785,7 @@ struct Index {
                   .fontSize(15)
                   .fontWeight(FontWeight.Medium)
                   .fontColor('#EEF3F8')
-                Text(dev.trusted ? '已长期信任 · 免输 6 位码' : '需 6 位配对码确认')
+                Text(dev.trusted ? '局域网 · 已长期信任 · 免输 6 位码' : '局域网 · 需 6 位配对码确认')
                   .fontSize(11)
                   .fontColor(dev.trusted ? '#56D364' : '#79C0FF')
               }
@@ -540,6 +804,45 @@ struct Index {
             .borderRadius(10)
             .backgroundColor('#1C2531')
           }, (dev: DiscoveredDevice) => dev.id)
+
+          Text('附近蓝牙设备（无需局域网 · 自动建临时热点直传）')
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#79C0FF')
+            .width('100%')
+            .margin({ top: 6 })
+          if (this.blePeers.length === 0) {
+            Text('正在蓝牙扫描附近 ZTransfer 设备（请确保双方均已开启蓝牙）...')
+              .fontSize(11)
+              .fontColor('#8B9BB0')
+              .width('100%')
+          }
+          ForEach(this.blePeers, (peer: BleDiscoveredPeer) => {
+            Row({ space: 10 }) {
+              Column({ space: 3 }) {
+                Text(peer.nickname)
+                  .fontSize(15)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor('#EEF3F8')
+                Text(peer.trusted ? '蓝牙临时直连 · 已信任 · 免输码' : '蓝牙临时直连 · 6 位配对码组网')
+                  .fontSize(11)
+                  .fontColor(peer.trusted ? '#56D364' : '#D2A8FF')
+              }
+              .layoutWeight(1)
+              .alignItems(HorizontalAlign.Start)
+
+              Button('直连发送')
+                .fontSize(12)
+                .backgroundColor('#8957E5')
+                .onClick(() => {
+                  this.sendToBlePeer(peer);
+                })
+            }
+            .width('100%')
+            .padding(10)
+            .borderRadius(10)
+            .backgroundColor('#1F1D30')
+          }, (peer: BleDiscoveredPeer) => peer.id)
         }
         .width('100%')
         .padding(12)
@@ -566,9 +869,9 @@ struct Index {
                   .fontSize(13)
                   .fontColor('#EEF3F8')
                   .layoutWeight(1)
-                Text(tx.status)
+                Text(this.savedGalleryIds.includes(tx.transfer_id) ? '已存相册(ZTransfer)' : tx.status)
                   .fontSize(11)
-                  .fontColor('#8B9BB0')
+                  .fontColor(this.savedGalleryIds.includes(tx.transfer_id) ? '#56D364' : '#8B9BB0')
               }
               .width('100%')
               Progress({
@@ -577,10 +880,45 @@ struct Index {
                 type: ProgressType.Linear
               })
                 .width('100%')
-              Text(`${this.formatBytes(tx.committed_bytes)} / ${this.formatBytes(tx.total_bytes)}${tx.compression_saved_bytes > 1024 ? ' · 压缩省 ' + this.formatBytes(tx.compression_saved_bytes) : ''}`)
-                .fontSize(11)
-                .fontColor('#8B9BB0')
-                .width('100%')
+              Row({ space: 8 }) {
+                Text(`${this.formatBytes(tx.committed_bytes)} / ${this.formatBytes(tx.total_bytes)}${tx.compression_saved_bytes > 1024 ? ' · 压缩省 ' + this.formatBytes(tx.compression_saved_bytes) : ''}`)
+                  .fontSize(11)
+                  .fontColor('#8B9BB0')
+                  .layoutWeight(1)
+
+                if (this.isPendingManualGallerySave(tx) && tx.final_path) {
+                  SaveButton({
+                    icon: SaveIconStyle.FULL_FILLED,
+                    text: SaveDescription.SAVE_TO_GALLERY,
+                    buttonType: ButtonType.Capsule
+                  })
+                    .height(28)
+                    .fontSize(11)
+                    .onClick(async (_event: ClickEvent, result: SaveButtonOnClickResult) => {
+                      if (result === SaveButtonOnClickResult.SUCCESS && tx.final_path) {
+                        const media = classifyStandaloneMedia(tx.title);
+                        if (media) {
+                          try {
+                            const ctx = getContext(this) as common.UIAbilityContext;
+                            const ok = await saveSingleMediaViaSaveButton(ctx, {
+                              transferId: tx.transfer_id,
+                              relativePath: tx.title,
+                              localPath: tx.final_path,
+                              media: media
+                            });
+                            if (ok) {
+                              this.savedGalleryIds = [...this.savedGalleryIds, tx.transfer_id];
+                              this.toastMessage = `已保存「${tx.title}」到系统相册（来源相册：ZTransfer）`;
+                            }
+                          } catch (err) {
+                            this.toastMessage = `保存相册失败：${String(err)}`;
+                          }
+                        }
+                      }
+                    })
+                }
+              }
+              .width('100%')
             }
             .width('100%')
             .padding(10)

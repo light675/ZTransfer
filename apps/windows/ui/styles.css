@@ -165,3 +165,16 @@ h2 { margin: 0; font-size: 15px; }
   padding: 9px 20px; border-top: 1px solid var(--border);
   background: var(--panel); font-size: 12px; color: var(--muted);
 }
+
+.direct-banner {
+  background: rgba(46, 160, 67, 0.14);
+  border-color: var(--ok);
+}
+.ble-card {
+  border-color: rgba(137, 87, 229, 0.55);
+  background: #1b1a2d;
+}
+.tag-ble {
+  font-size: 11px;
+  color: #d2a8ff;
+}

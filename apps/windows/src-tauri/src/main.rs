@@ -1,9 +1,10 @@
 // Copyright 2026 ZTransfer Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! ZTransfer v0.2 Windows Tauri v2 backend.
-//! Zero-config local LAN discovery, 3-tier visibility, 6-digit PIN SPAKE2+mTLS pairing,
-//! native file/folder pickers and OS-level drag-and-drop with 3-tier adaptive Zstd compression.
+//! ZTransfer Windows Tauri v2 backend.
+//! Zero-config local LAN discovery, BLE + Wi-Fi Direct router-less temporary networking,
+//! 3-tier visibility, 6-digit PIN SPAKE2+mTLS pairing, native file/folder pickers and
+//! OS-level drag-and-drop with 3-tier adaptive Zstd compression.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -14,11 +15,15 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::{DragDropEvent, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
+use windows_radio::{
+    initiate_windows_ble_send, submit_windows_ble_pin, DirectLinkUiStatus, WindowsRadioController,
+};
 use ztransfer_core::discovery::{VisibilityMode, DEFAULT_DISCOVERY_PORT};
 use ztransfer_core::engine::{EngineStateSnapshot, ZTransferEngine};
 
 struct DesktopState {
     engine: Arc<ZTransferEngine>,
+    radio: Arc<Mutex<WindowsRadioController>>,
     dropped_paths: Mutex<Vec<String>>,
     drag_hover: Mutex<bool>,
 }
@@ -31,7 +36,73 @@ struct DragStateDelta {
 
 #[tauri::command]
 fn get_state(state: State<'_, DesktopState>) -> EngineStateSnapshot {
-    state.engine.state_snapshot()
+    let snap = state.engine.state_snapshot();
+    // If Windows hosted a temporary Wi-Fi Direct AP for a BLE-initiated transfer and the peer
+    // just joined our temporary subnet, start the queued mTLS 1.3 upload automatically.
+    let queued = {
+        let mut r = state.radio.lock().unwrap();
+        if !r.pending_ble_send_paths.is_empty() {
+            let target = snap.nearby_devices.iter().find(|d| {
+                r.pending_ble_peer_fp
+                    .as_deref()
+                    .map(|fp| d.trusted_fingerprint.as_deref() == Some(fp))
+                    .unwrap_or(false)
+                    || r.pending_ble_peer_nick.as_deref() == Some(d.nickname.as_str())
+            });
+            target.map(|dev| {
+                let paths = std::mem::take(&mut r.pending_ble_send_paths);
+                let trust = r.pending_ble_trust_long_term;
+                (dev.clone(), paths, trust)
+            })
+        } else {
+            None
+        }
+    };
+    if let Some((dev, paths, trust)) = queued {
+        let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        let _ = state.engine.start_send_paths(
+            dev.host,
+            dev.port,
+            dev.nickname,
+            dev.trusted_fingerprint,
+            path_bufs,
+            trust,
+        );
+    }
+    snap
+}
+
+#[tauri::command]
+fn get_direct_link_status(state: State<'_, DesktopState>) -> DirectLinkUiStatus {
+    state.radio.lock().unwrap().ui_status.clone()
+}
+
+#[tauri::command]
+fn close_direct_link(state: State<'_, DesktopState>) -> bool {
+    state.radio.lock().unwrap().close_session_network()
+}
+
+#[tauri::command]
+fn send_paths_via_ble(
+    state: State<'_, DesktopState>,
+    ble_address: String,
+    target_nickname: String,
+    trusted_fp: Option<String>,
+    paths: Vec<String>,
+    trust_long_term: bool,
+) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err("请先拖入或选择要发送的文件 / 文件夹".into());
+    }
+    initiate_windows_ble_send(
+        state.radio.clone(),
+        state.engine.clone(),
+        ble_address,
+        target_nickname,
+        trusted_fp,
+        paths,
+        trust_long_term,
+    )
 }
 
 #[tauri::command]
@@ -144,6 +215,15 @@ fn submit_pairing_pin(
     pin: String,
     trust_long_term: bool,
 ) -> Result<(), String> {
+    if session_id.starts_with("ble-") {
+        return submit_windows_ble_pin(
+            state.radio.clone(),
+            state.engine.clone(),
+            &session_id,
+            &pin,
+            trust_long_term,
+        );
+    }
     state
         .engine
         .submit_pairing_pin(&session_id, &pin, trust_long_term)
@@ -220,7 +300,8 @@ fn default_data_dir() -> PathBuf {
 
 fn default_downloads_dir(data_dir: &std::path::Path) -> PathBuf {
     std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
+        .or_else(|_| std::env::var_os("HOME").ok_or(()))
+        .ok()
         .map(|h| PathBuf::from(h).join("Downloads").join("ZTransfer"))
         .unwrap_or_else(|| data_dir.join("Downloads"))
 }
@@ -248,14 +329,18 @@ fn main() {
         .build()
         .expect("failed to build Tokio runtime");
 
-    let engine = rt
-        .block_on(ZTransferEngine::start(
+    let engine = Arc::new(
+        rt.block_on(ZTransferEngine::start(
             data_dir,
             receive_dir,
             nickname,
             DEFAULT_DISCOVERY_PORT,
         ))
-        .expect("failed to start ZTransferEngine");
+        .expect("failed to start ZTransferEngine"),
+    );
+
+    let radio = Arc::new(Mutex::new(WindowsRadioController::default()));
+    WindowsRadioController::start_ble_services(radio.clone(), engine.clone());
 
     // Keep runtime alive for background server, discovery, and transfer tasks.
     let _rt_guard = rt.enter();
@@ -264,12 +349,13 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(DesktopState {
-            engine: Arc::new(engine),
+            engine,
+            radio,
             dropped_paths: Mutex::new(Vec::new()),
             drag_hover: Mutex::new(false),
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::DragDrop(drag_event) = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::DragDrop(drag_event) => {
                 let state = window.state::<DesktopState>();
                 match drag_event {
                     DragDropEvent::Enter { .. } => {
@@ -299,9 +385,17 @@ fn main() {
                     _ => {}
                 }
             }
+            WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed => {
+                let state = window.state::<DesktopState>();
+                state.radio.lock().unwrap().close_session_network();
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             get_state,
+            get_direct_link_status,
+            close_direct_link,
+            send_paths_via_ble,
             drain_drag_state,
             pick_files,
             pick_folders,

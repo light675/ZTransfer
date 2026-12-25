@@ -78,6 +78,53 @@ async function sendToDevice(dev) {
   }
 }
 
+async function sendToBlePeer(peer) {
+  if (!stagedPaths.length) {
+    toast('请先拖入或选择要发送的文件 / 文件夹');
+    return;
+  }
+  try {
+    const trustLongTerm = document.getElementById('chk-trust-outbound').checked;
+    await invoke('send_paths_via_ble', {
+      bleAddress: peer.ble_address,
+      targetNickname: peer.nickname,
+      trustedFp: peer.trusted_fingerprint || null,
+      paths: stagedPaths,
+      trustLongTerm,
+    });
+    toast(
+      peer.trusted
+        ? `已通过蓝牙向已信任设备「${peer.nickname}」发起临时直连组网...`
+        : `已通过蓝牙向「${peer.nickname}」发起临时组网，请在对方输入 6 位配对码`
+    );
+    stagedPaths = [];
+    renderStaged();
+    refreshState();
+  } catch (err) {
+    toast(`蓝牙临时组网失败：${err}`);
+  }
+}
+
+function renderDirectLinkStatus(dl) {
+  if (!dl) return;
+  const banner = document.getElementById('direct-link-banner');
+  const detail = document.getElementById('direct-link-detail');
+  const bleHint = document.getElementById('ble-status-hint');
+  if (dl.active) {
+    banner.classList.remove('hidden');
+    detail.textContent = dl.detail || `临时直连热点 ${dl.ssid}`;
+  } else {
+    banner.classList.add('hidden');
+  }
+  if (dl.ble_ready) {
+    bleHint.textContent = '蓝牙已就绪 · 点击即组网';
+  } else if (dl.ble_error) {
+    bleHint.textContent = `蓝牙未就绪：${dl.ble_error}`;
+  } else {
+    bleHint.textContent = '蓝牙初始化中...';
+  }
+}
+
 function renderState(st) {
   latestState = st;
   const nickEl = document.getElementById('nickname-input');
@@ -125,7 +172,7 @@ function renderState(st) {
     card.dataset.sid = p.session_id;
     card.innerHTML = `
       <div>
-        <div><strong>${p.initiator_nickname}</strong> 请求连接并发送：${p.preview.summary || '文件'}（${fmtBytes(p.preview.total_bytes)}）</div>
+        <div><strong>${p.session_id.startsWith('ble-') ? '[蓝牙临时直连] ' : ''}${p.initiator_nickname}</strong> 请求连接并发送：${p.preview.summary || '文件'}（${fmtBytes(p.preview.total_bytes)}）</div>
         <div class="hint">请输入发起端显示的 6 位配对码（剩余尝试 ${p.attempts_remaining} 次）</div>
         <label class="trust-check" style="margin-top:6px;">
           <input type="checkbox" class="pin-trust-chk" ${saved.trust ? 'checked' : ''} />
@@ -188,10 +235,10 @@ function renderState(st) {
     incWrap.appendChild(card);
   }
 
-  // 4) Nearby devices grid
+  // 4) Nearby devices grid (LAN)
   const devEl = document.getElementById('devices-list');
   if (!st.nearby_devices.length) {
-    devEl.innerHTML = '<div class="empty-state">暂未发现附近设备（确认两台设备在同一局域网且未设为“不可见”）</div>';
+    devEl.innerHTML = '<div class="empty-state">暂未发现局域网设备（校园网隔离时请点击下方蓝牙设备临时组网）</div>';
   } else {
     devEl.innerHTML = '';
     for (const dev of st.nearby_devices) {
@@ -199,9 +246,27 @@ function renderState(st) {
       btn.className = 'device-card';
       btn.innerHTML = `
         <strong>${dev.nickname}</strong>
-        <span class="${dev.trusted ? 'tag-trusted' : 'tag-new'}">${dev.trusted ? '已长期信任 · 免输码' : '需 6 位配对码'}</span>`;
+        <span class="${dev.trusted ? 'tag-trusted' : 'tag-new'}">${dev.trusted ? '局域网 · 已信任 · 免输码' : '局域网 · 需 6 位配对码'}</span>`;
       btn.onclick = () => sendToDevice(dev);
       devEl.appendChild(btn);
+    }
+  }
+
+  // 4b) Nearby BLE devices grid (Router-less Direct-Link)
+  const bleEl = document.getElementById('ble-devices-list');
+  const bleList = Array.isArray(st.ble_peers) ? st.ble_peers : [];
+  if (!bleList.length) {
+    bleEl.innerHTML = '<div class="empty-state">暂未扫描到附近蓝牙 ZTransfer 设备（请确认双方已打开蓝牙且未设为“不可见”）</div>';
+  } else {
+    bleEl.innerHTML = '';
+    for (const peer of bleList) {
+      const btn = document.createElement('button');
+      btn.className = 'device-card ble-card';
+      btn.innerHTML = `
+        <strong>${peer.nickname}</strong>
+        <span class="${peer.trusted ? 'tag-trusted' : 'tag-ble'}">${peer.trusted ? '蓝牙临时直连 · 已信任' : '蓝牙临时直连 · 6 位码组网'}</span>`;
+      btn.onclick = () => sendToBlePeer(peer);
+      bleEl.appendChild(btn);
     }
   }
 
@@ -279,9 +344,10 @@ function renderTrustedModal(peers) {
 async function refreshState() {
   if (!invoke) return;
   try {
-    const [st, drag] = await Promise.all([
+    const [st, drag, directStatus] = await Promise.all([
       invoke('get_state'),
       invoke('drain_drag_state').catch(() => null),
+      invoke('get_direct_link_status').catch(() => null),
     ]);
     if (drag) {
       dz.classList.toggle('drag-over', Boolean(drag.drag_hover));
@@ -292,6 +358,7 @@ async function refreshState() {
         }
       }
     }
+    renderDirectLinkStatus(directStatus);
     renderState(st);
   } catch (err) {
     toast(`状态同步失败：${err}`);
@@ -371,6 +438,17 @@ document.getElementById('btn-trusted-modal').onclick = () => {
 };
 document.getElementById('btn-close-modal').onclick = () => {
   document.getElementById('trusted-modal').classList.add('hidden');
+};
+
+document.getElementById('btn-close-direct-link').onclick = async () => {
+  if (!invoke) return;
+  try {
+    await invoke('close_direct_link');
+    toast('已关闭临时直连网络并恢复原 Wi-Fi');
+    refreshState();
+  } catch (err) {
+    toast(`关闭临时直连失败：${err}`);
+  }
 };
 
 // Native Tauri v2 Rust-backed Drag & Drop support for files AND folders!

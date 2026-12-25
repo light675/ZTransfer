@@ -29,6 +29,15 @@
     </div>
   </header>
 
+  <!-- Active temporary Wi-Fi Direct / BLE direct-link banner -->
+  <section id="direct-link-banner" class="banner direct-banner hidden">
+    <div>
+      <div class="banner-title">无局域网临时直连已激活</div>
+      <div class="banner-sub" id="direct-link-detail">临时热点运行中</div>
+    </div>
+    <button id="btn-close-direct-link" class="danger">关闭临时直连</button>
+  </section>
+
   <!-- Active 6-digit PIN banner (Initiator) -->
   <section id="outbound-pin-banner" class="banner pin-banner hidden">
     <div>
@@ -76,6 +85,14 @@
       </div>
       <div id="devices-list" class="device-grid">
         <div class="empty-state">正在局域网搜索附近运行 ZTransfer 的设备...</div>
+      </div>
+
+      <div class="panel-head" style="margin-top: 14px;">
+        <h2>附近蓝牙设备（无需局域网 · 自动临时组网）</h2>
+        <span class="hint" id="ble-status-hint">蓝牙扫描中</span>
+      </div>
+      <div id="ble-devices-list" class="device-grid">
+        <div class="empty-state">正在扫描附近开启蓝牙的 ZTransfer 设备...</div>
       </div>
 
       <div class="panel-head" style="margin-top: 16px;">

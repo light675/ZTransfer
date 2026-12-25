@@ -10,6 +10,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
+use ztransfer_core::direct_link::{
+    generate_temp_ap_identity, BleDeviceInfo, DirectApCredentials, DirectApRole, DirectLinkPacket,
+};
 use ztransfer_core::discovery::{VisibilityMode, DEFAULT_DISCOVERY_PORT};
 use ztransfer_core::engine::ZTransferEngine;
 
@@ -73,6 +76,57 @@ struct DecideTransferArgs {
     accept: bool,
 }
 
+#[derive(Deserialize)]
+struct BleLocalInfoArgs {
+    can_host_ap: bool,
+    can_join_ap: bool,
+}
+
+#[derive(Deserialize)]
+struct BleEvalPeerArgs {
+    info: BleDeviceInfo,
+    ble_address: String,
+    rssi_dbm: i16,
+}
+
+#[derive(Deserialize)]
+struct BleTrustedOfferArgs {
+    trusted_peer_fp: String,
+    hosted_creds: Option<DirectApCredentials>,
+}
+
+#[derive(Deserialize)]
+struct BleStartPinOfferArgs {
+    target_nickname: String,
+    summary: String,
+    file_count: u64,
+    total_bytes: u64,
+    hosted_creds: Option<DirectApCredentials>,
+    trust_long_term: bool,
+}
+
+#[derive(Deserialize)]
+struct BleSubmitPinArgs {
+    session_id: String,
+    pin: String,
+    trust_long_term: bool,
+    role_swap_creds: Option<DirectApCredentials>,
+}
+
+#[derive(Deserialize)]
+struct BleBuildCredsArgs {
+    role: DirectApRole,
+    ssid: String,
+    passphrase: String,
+    host_ip: String,
+}
+
+#[derive(Deserialize)]
+struct BleRoleSwapReplyArgs {
+    session_id: String,
+    hosted_creds: DirectApCredentials,
+}
+
 /// Platform-independent JSON command dispatcher (callable from N-API on OHOS and unit-tested on Linux).
 pub fn invoke_json(cmd: &str, payload_json: &str) -> String {
     match dispatch(cmd, payload_json) {
@@ -127,6 +181,140 @@ fn dispatch(cmd: &str, payload_json: &str) -> Result<Value, String> {
                 .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
             eng.set_nickname(name.clone());
             Ok(json!({ "nickname": name }))
+        }
+        "set_receive_dir" => {
+            let path = payload_json.trim().trim_matches('"').to_string();
+            let guard = engine_slot().lock().unwrap();
+            let eng = guard
+                .as_ref()
+                .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
+            let free = eng
+                .set_receive_dir(PathBuf::from(&path))
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "receive_dir": path, "free_space_bytes": free }))
+        }
+        "ble_local_info" => {
+            let args: BleLocalInfoArgs = serde_json::from_str(payload_json)
+                .map_err(|e| format!("bad ble info args: {e}"))?;
+            let guard = engine_slot().lock().unwrap();
+            let eng = guard
+                .as_ref()
+                .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
+            let info = eng.ble_local_info(args.can_host_ap, args.can_join_ap);
+            serde_json::to_value(info).map_err(|e| e.to_string())
+        }
+        "ble_evaluate_peer" => {
+            let args: BleEvalPeerArgs = serde_json::from_str(payload_json)
+                .map_err(|e| format!("bad ble eval args: {e}"))?;
+            let guard = engine_slot().lock().unwrap();
+            let eng = guard
+                .as_ref()
+                .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
+            let peer =
+                eng.ble_evaluate_and_record_peer(&args.info, &args.ble_address, args.rssi_dbm);
+            serde_json::to_value(peer).map_err(|e| e.to_string())
+        }
+        "ble_generate_ap_identity" => {
+            let (ssid, passphrase) = generate_temp_ap_identity();
+            Ok(json!({ "ssid": ssid, "passphrase": passphrase }))
+        }
+        "ble_build_temp_creds" => {
+            let args: BleBuildCredsArgs = serde_json::from_str(payload_json)
+                .map_err(|e| format!("bad ble creds args: {e}"))?;
+            let guard = engine_slot().lock().unwrap();
+            let eng = guard
+                .as_ref()
+                .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
+            let creds = eng.ble_build_temp_ap_credentials(
+                args.role,
+                args.ssid,
+                args.passphrase,
+                args.host_ip,
+            );
+            serde_json::to_value(creds).map_err(|e| e.to_string())
+        }
+        "ble_create_trusted_offer" => {
+            let args: BleTrustedOfferArgs = serde_json::from_str(payload_json)
+                .map_err(|e| format!("bad ble trusted offer args: {e}"))?;
+            let guard = engine_slot().lock().unwrap();
+            let eng = guard
+                .as_ref()
+                .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
+            let pkt = eng
+                .ble_create_trusted_offer(&args.trusted_peer_fp, args.hosted_creds)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(pkt).map_err(|e| e.to_string())
+        }
+        "ble_start_pin_offer" => {
+            let args: BleStartPinOfferArgs = serde_json::from_str(payload_json)
+                .map_err(|e| format!("bad ble pin offer args: {e}"))?;
+            let guard = engine_slot().lock().unwrap();
+            let eng = guard
+                .as_ref()
+                .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
+            let (sid, pin_display, pkt) = eng
+                .ble_start_pin_offer(
+                    args.target_nickname,
+                    args.summary,
+                    args.file_count,
+                    args.total_bytes,
+                    args.hosted_creds,
+                    args.trust_long_term,
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "session_id": sid,
+                "pin_display": pin_display,
+                "packet": pkt,
+            }))
+        }
+        "ble_submit_receiver_pin" => {
+            let args: BleSubmitPinArgs = serde_json::from_str(payload_json)
+                .map_err(|e| format!("bad ble submit pin args: {e}"))?;
+            let guard = engine_slot().lock().unwrap();
+            let eng = guard
+                .as_ref()
+                .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
+            let pkt = eng
+                .ble_submit_receiver_pin(
+                    &args.session_id,
+                    &args.pin,
+                    args.trust_long_term,
+                    args.role_swap_creds,
+                )
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(pkt).map_err(|e| e.to_string())
+        }
+        "ble_build_role_swap_reply" => {
+            let args: BleRoleSwapReplyArgs = serde_json::from_str(payload_json)
+                .map_err(|e| format!("bad ble swap reply args: {e}"))?;
+            let guard = engine_slot().lock().unwrap();
+            let eng = guard
+                .as_ref()
+                .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
+            let pkt = eng
+                .direct_link
+                .build_trusted_role_swap_reply(&args.session_id, args.hosted_creds)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(pkt).map_err(|e| e.to_string())
+        }
+        "ble_handle_packet" => {
+            let pkt: DirectLinkPacket = serde_json::from_str(payload_json)
+                .map_err(|e| format!("bad ble direct packet: {e}"))?;
+            let guard = engine_slot().lock().unwrap();
+            let eng = guard
+                .as_ref()
+                .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
+            let action = eng.ble_handle_packet(pkt).map_err(|e| e.to_string())?;
+            serde_json::to_value(action).map_err(|e| e.to_string())
+        }
+        "ble_needs_role_swap" => {
+            let sid = payload_json.trim().trim_matches('"');
+            let guard = engine_slot().lock().unwrap();
+            let eng = guard
+                .as_ref()
+                .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
+            Ok(json!({ "needs_role_swap": eng.direct_link.inbound_session_needs_role_swap(sid) }))
         }
         "submit_pairing_pin" => {
             let args: SubmitPinArgs =
