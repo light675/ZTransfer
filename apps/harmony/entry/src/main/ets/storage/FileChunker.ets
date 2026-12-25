@@ -30,11 +30,12 @@ export async function pickFilesToSend(): Promise<PickedFile[]> {
   const options = new picker.DocumentSelectOptions();
   options.maxSelectNumber = 10;
   const uris = await docPicker.select(options);
-  return uris.map((uri) => {
+  return uris.map((uri: string): PickedFile => {
     const decoded = decodeURIComponent(uri);
     const slashIdx = decoded.lastIndexOf('/');
     const fileName = slashIdx >= 0 ? decoded.slice(slashIdx + 1) : decoded;
-    return { uri, fileName };
+    const item: PickedFile = { uri: uri, fileName: fileName };
+    return item;
   });
 }
 

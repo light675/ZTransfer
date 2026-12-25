@@ -25,7 +25,7 @@ fi
 
 if [ -d "$COMMANDLINE_TOOL_DIR" ]; then
   export DEVECO_SDK_HOME="${DEVECO_SDK_HOME:-$COMMANDLINE_TOOL_DIR/sdk}"
-  export PATH="$COMMANDLINE_TOOL_DIR/node/bin:$COMMANDLINE_TOOL_DIR/hvigor/bin:$COMMANDLINE_TOOL_DIR/ohpm/bin:$COMMANDLINE_TOOL_DIR/bin:$DEVECO_SDK_HOME/default/openharmony/toolchains:$PATH"
+  export PATH="$COMMANDLINE_TOOL_DIR/tool/node/bin:$COMMANDLINE_TOOL_DIR/node/bin:$COMMANDLINE_TOOL_DIR/bin:$COMMANDLINE_TOOL_DIR/hvigor/bin:$COMMANDLINE_TOOL_DIR/ohpm/bin:$DEVECO_SDK_HOME/default/openharmony/toolchains:$PATH"
 fi
 
 MISSING=()

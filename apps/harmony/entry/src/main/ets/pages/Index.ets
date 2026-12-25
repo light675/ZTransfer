@@ -3,6 +3,8 @@
 
 import { BleDiscoveryService, PairingBootstrap } from '../protocol/BleDiscovery';
 import { WifiCoordinator } from '../network/WifiCoordinator';
+import { MtlsTransferClient, ProgressSnapshot } from '../network/MtlsClient';
+import { ResumeStore } from '../storage/ResumeStore';
 import { pickFilesToSend, PickedFile } from '../storage/FileChunker';
 
 @Entry
@@ -19,6 +21,15 @@ struct Index {
 
   private bleService: BleDiscoveryService = new BleDiscoveryService();
   private wifiCoord: WifiCoordinator = new WifiCoordinator();
+  private resumeStore: ResumeStore = new ResumeStore();
+  private activeClient: MtlsTransferClient | undefined = undefined;
+
+  private onProgressUpdate(p: ProgressSnapshot): void {
+    if (p.totalBytes > 0) {
+      this.progressPercent = Math.min(100, (p.committedBytes / p.totalBytes) * 100);
+    }
+    this.speedLabel = `${(p.bytesPerSec / (1024 * 1024)).toFixed(2)} MB/s`;
+  }
 
   private formatBytes(bytes: number): string {
     const units = ['B', 'KiB', 'MiB', 'GiB'];

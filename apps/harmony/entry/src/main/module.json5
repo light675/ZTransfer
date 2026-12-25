@@ -15,8 +15,10 @@
         "name": "EntryAbility",
         "srcEntry": "./ets/entryability/EntryAbility.ets",
         "description": "$string:EntryAbility_desc",
+        "icon": "$media:startIcon",
         "label": "$string:EntryAbility_label",
-        "startWindowBackground": "#0F1419",
+        "startWindowIcon": "$media:startIcon",
+        "startWindowBackground": "$color:start_window_background",
         "exported": true,
         "skills": [
           {

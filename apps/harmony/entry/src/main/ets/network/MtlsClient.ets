@@ -54,6 +54,11 @@ interface HttpRawResponse {
   body: Uint8Array;
 }
 
+interface FinalizePayload {
+  expected_size_bytes: number;
+  expected_file_sha256: string;
+}
+
 export class MtlsTransferClient {
   private cfg: PeerConnectionConfig;
   private cancelled: boolean = false;
@@ -84,7 +89,9 @@ export class MtlsTransferClient {
     this.cancelled = false;
     const startedMs = Date.now();
     const manifest = await buildManifestFromUri(fileUri, relativePath, DEFAULT_CHUNK_SIZE);
-    const [fullSize, fullSha256] = await computeStreamingSha256(fileUri);
+    const hashTuple = await computeStreamingSha256(fileUri);
+    const fullSize = hashTuple[0];
+    const fullSha256 = hashTuple[1];
     if (fullSize !== manifest.size_bytes) {
       throw new Error('源文件在计算摘要期间发生变化，已中止任务');
     }
@@ -103,16 +110,17 @@ export class MtlsTransferClient {
       protocol_version: PROTOCOL_VERSION,
       transfer_id: transferId,
       direction: 'upload',
-      manifest,
+      manifest: manifest,
       conflict_policy: 'rename'
     };
+    const proposeHeaders = new Map<string, string>();
+    proposeHeaders.set(HDR_AUTH, authToken);
+    proposeHeaders.set('content-type', 'application/json');
+
     const proposeRespRaw = await this.request(
       'POST',
       '/api/v1/transfers/propose',
-      {
-        [HDR_AUTH]: authToken,
-        'content-type': 'application/json'
-      },
+      proposeHeaders,
       utf8ToBytes(JSON.stringify(proposeBody))
     );
     const proposeResp = this.parseJson<ProposeTransferResponse>(proposeRespRaw);
@@ -120,13 +128,14 @@ export class MtlsTransferClient {
       throw new Error(proposeResp.reason ?? '接收端拒绝了传输请求');
     }
     if (proposeResp.status === 'completed' && proposeResp.final_sha256 === fullSha256) {
-      return {
+      const done: FinalizeResponse = {
         transfer_id: transferId,
         status: 'completed',
         final_sha256: proposeResp.final_sha256,
         final_path: proposeResp.final_path ?? '',
         already_completed: true
       };
+      return done;
     }
 
     const committedSet = new Set<number>(proposeResp.committed_chunks);
@@ -136,8 +145,8 @@ export class MtlsTransferClient {
     try {
       // Verify committed sample chunks still match local source file.
       for (const sample of proposeResp.committed_sample_hashes) {
-        const [off, len] = computeChunkBounds(manifest.size_bytes, manifest.chunk_size, sample.chunk_index);
-        const bytes = await readExactChunkAt(file.fd, off, len);
+        const bounds = computeChunkBounds(manifest.size_bytes, manifest.chunk_size, sample.chunk_index);
+        const bytes = await readExactChunkAt(file.fd, bounds[0], bounds[1]);
         const digest = await sha256Hex(bytes);
         if (digest !== sample.sha256) {
           throw new Error(`源文件第 ${sample.chunk_index} 块已变化，禁止拼接不同版本`);
@@ -151,7 +160,9 @@ export class MtlsTransferClient {
         if (committedSet.has(idx)) {
           continue;
         }
-        const [offset, len] = computeChunkBounds(manifest.size_bytes, manifest.chunk_size, idx);
+        const bounds = computeChunkBounds(manifest.size_bytes, manifest.chunk_size, idx);
+        const offset = bounds[0];
+        const len = bounds[1];
         const chunkData = await readExactChunkAt(file.fd, offset, len);
         const chunkSha = await sha256Hex(chunkData);
         const chunkToken = await issueTransferToken(
@@ -163,28 +174,30 @@ export class MtlsTransferClient {
           Math.floor(Date.now() / 1000) + 600
         );
 
+        const putHeaders = new Map<string, string>();
+        putHeaders.set(HDR_AUTH, chunkToken);
+        putHeaders.set(HDR_OFFSET, String(offset));
+        putHeaders.set(HDR_LENGTH, String(len));
+        putHeaders.set(HDR_CHUNK_SHA256, chunkSha);
+        putHeaders.set(HDR_FILE_VERSION, manifest.file_version_hash);
+        putHeaders.set('content-type', 'application/octet-stream');
+
         const putResp = await this.request(
           'PUT',
           `/api/v1/transfers/${transferId}/chunks/${idx}`,
-          {
-            [HDR_AUTH]: chunkToken,
-            [HDR_OFFSET]: String(offset),
-            [HDR_LENGTH]: String(len),
-            [HDR_CHUNK_SHA256]: chunkSha,
-            [HDR_FILE_VERSION]: manifest.file_version_hash,
-            'content-type': 'application/octet-stream'
-          },
+          putHeaders,
           chunkData
         );
         const ack = this.parseJson<ChunkAckResponse>(putResp);
         sessionSentBytes += len;
         const elapsedSec = Math.max(0.001, (Date.now() - startedMs) / 1000);
-        onProgress({
-          transferId,
+        const snap: ProgressSnapshot = {
+          transferId: transferId,
           committedBytes: ack.committed_bytes,
           totalBytes: manifest.size_bytes,
           bytesPerSec: sessionSentBytes / elapsedSec
-        });
+        };
+        onProgress(snap);
       }
     } finally {
       await fs.close(file);
@@ -198,19 +211,18 @@ export class MtlsTransferClient {
       'upload',
       Math.floor(Date.now() / 1000) + 600
     );
+    const finHeaders = new Map<string, string>();
+    finHeaders.set(HDR_AUTH, finToken);
+    finHeaders.set('content-type', 'application/json');
+    const finPayload: FinalizePayload = {
+      expected_size_bytes: manifest.size_bytes,
+      expected_file_sha256: fullSha256
+    };
     const finResp = await this.request(
       'POST',
       `/api/v1/transfers/${transferId}/finalize`,
-      {
-        [HDR_AUTH]: finToken,
-        'content-type': 'application/json'
-      },
-      utf8ToBytes(
-        JSON.stringify({
-          expected_size_bytes: manifest.size_bytes,
-          expected_file_sha256: fullSha256
-        })
-      )
+      finHeaders,
+      utf8ToBytes(JSON.stringify(finPayload))
     );
     return this.parseJson<FinalizeResponse>(finResp);
   }
@@ -221,7 +233,7 @@ export class MtlsTransferClient {
   private async request(
     method: string,
     path: string,
-    headers: Record<string, string>,
+    headers: Map<string, string>,
     body: Uint8Array
   ): Promise<HttpRawResponse> {
     const tls = socket.constructTLSSocketInstance();
@@ -243,9 +255,9 @@ export class MtlsTransferClient {
       `Content-Length: ${body.byteLength}`,
       'Connection: close'
     ];
-    for (const [k, v] of Object.entries(headers)) {
+    headers.forEach((v: string, k: string) => {
       headerLines.push(`${k}: ${v}`);
-    }
+    });
     const headBytes = utf8ToBytes(headerLines.join('\r\n') + '\r\n\r\n');
     const reqBuf = new Uint8Array(headBytes.length + body.length);
     reqBuf.set(headBytes, 0);

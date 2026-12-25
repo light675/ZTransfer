@@ -128,7 +128,7 @@ export class ResumeStore {
       this.rdb.commit();
     } catch (err) {
       this.rdb.rollBack();
-      throw err;
+      throw new Error(`提交分块进度事务失败: ${String(err)}`);
     }
   }
 
