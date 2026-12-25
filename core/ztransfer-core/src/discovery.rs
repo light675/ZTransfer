@@ -492,6 +492,10 @@ impl LanDiscoveryService {
         self.warning.clone()
     }
 
+    pub fn devices_handle(&self) -> Arc<Mutex<HashMap<String, DiscoveredDevice>>> {
+        self.devices.clone()
+    }
+
     pub fn ephemeral_id(&self) -> &str {
         &self.ephemeral_id
     }

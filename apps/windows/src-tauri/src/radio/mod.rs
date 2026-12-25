@@ -12,9 +12,11 @@ pub mod send_queue;
 pub mod wifi_direct;
 
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use ztransfer_core::engine::ZTransferEngine;
@@ -74,6 +76,17 @@ pub struct BleQueueTarget {
     pub ble_address: String,
     pub nickname: String,
     pub trusted_fp: Option<String>,
+}
+
+/// Pending Windows-initiated BLE send waiting for HarmonyOS to reverse-connect & pull the offer.
+#[derive(Debug)]
+pub struct PendingOutboundBleSend {
+    pub ble_address: String,
+    pub target_nickname: String,
+    pub paths: Vec<String>,
+    pub trust_long_term: bool,
+    pub deferred_pin: Option<(String, String)>,
+    pub completed_tx: Option<Sender<Result<(), String>>>,
 }
 
 /// Active temporary direct network status surfaced to the Windows desktop UI.
@@ -164,6 +177,9 @@ pub struct WindowsRadioController {
     pub previous_wifi_profile: Option<String>,
     pub joined_temp_wifi: bool,
     pub ble_adv_active: bool,
+    pub ble_wakeup_pending: bool,
+    pub outbound_gatt_frames: VecDeque<Vec<u8>>,
+    pub pending_outbound_send: Option<PendingOutboundBleSend>,
     pub total_ble_adv_seen: u64,
     pub zt_ble_adv_seen: u64,
     pub ble_queue_cancel: bool,
@@ -189,6 +205,9 @@ impl Default for WindowsRadioController {
             previous_wifi_profile: None,
             joined_temp_wifi: false,
             ble_adv_active: false,
+            ble_wakeup_pending: false,
+            outbound_gatt_frames: VecDeque::new(),
+            pending_outbound_send: None,
             total_ble_adv_seen: 0,
             zt_ble_adv_seen: 0,
             ble_queue_cancel: false,
@@ -245,6 +264,13 @@ impl WindowsRadioController {
     pub fn close_session_network(&mut self) -> bool {
         let mut changed = false;
         self.ble_queue_cancel = true;
+        self.ble_wakeup_pending = false;
+        self.outbound_gatt_frames.clear();
+        if let Some(mut pend) = self.pending_outbound_send.take() {
+            if let Some(tx) = pend.completed_tx.take() {
+                let _ = tx.send(Err("已取消发送".into()));
+            }
+        }
         self.ui_status.ble_queue_status.clear();
 
         if self.guard.should_teardown_network_on_close() {

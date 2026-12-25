@@ -10,9 +10,9 @@ use crate::client::{
 use crate::compression::scan_transfer_inputs;
 use crate::crypto::{now_unix_secs, DeviceIdentity};
 use crate::direct_link::{
-    build_ble_device_info, decode_ble_mfr_beacon, encode_ble_mfr_beacon, evaluate_ble_peer,
-    generate_temp_ap_identity, BleDeviceInfo, BleDiscoveredPeer, DirectApCredentials, DirectApRole,
-    DirectLinkAction, DirectLinkCoordinator, DirectLinkPacket,
+    build_ble_device_info, decode_ble_mfr_beacon, encode_ble_mfr_beacon_with_wakeup,
+    evaluate_ble_peer, generate_temp_ap_identity, BleDeviceInfo, BleDiscoveredPeer,
+    DirectApCredentials, DirectApRole, DirectLinkAction, DirectLinkCoordinator, DirectLinkPacket,
 };
 use crate::discovery::{
     DiscoveredDevice, LanDiscoveryService, VisibilityMode, DEFAULT_DISCOVERY_MCAST_ADDR,
@@ -475,6 +475,7 @@ impl ZTransferEngine {
 
         let identity = self.identity.clone();
         let store = self.store.clone();
+        let discovery_devices = self.discovery.devices_handle();
         let receive_dir = self.receive_dir.clone();
         let pending_incoming = self.pending_incoming.clone();
         let pending_pull_offers = self.pending_pull_offers.clone();
@@ -482,65 +483,102 @@ impl ZTransferEngine {
         let cancel_flags = self.cancel_flags.clone();
 
         self.rt_handle.spawn(async move {
-            let addr: SocketAddr = match format!("{host}:{port}").parse() {
-                Ok(a) => a,
-                Err(_) => return,
-            };
+            let mut last_err_log = String::new();
             while !stop.load(Ordering::SeqCst) {
+                // Build candidate addresses: primary AP gateway IP + any LAN-discovered IP for this peer.
+                let mut candidates: Vec<SocketAddr> = Vec::new();
+                if let Ok(a) = format!("{host}:{port}").parse::<SocketAddr>() {
+                    candidates.push(a);
+                }
+                let lan_devs: Vec<DiscoveredDevice> = discovery_devices
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .cloned()
+                    .collect();
+                for dev in lan_devs {
+                    if dev.trusted_fingerprint.as_deref() == Some(peer_fp.as_str())
+                        || dev.port == port
+                    {
+                        if let Ok(a) = format!("{}:{}", dev.host, dev.port).parse::<SocketAddr>() {
+                            if !candidates.contains(&a) {
+                                candidates.push(a);
+                            }
+                        }
+                    }
+                }
+
                 if let Ok(Some(peer)) = store.get_paired_peer(&peer_fp) {
-                    if let Ok(client) = ZTransferClient::new(
-                        addr,
-                        identity.clone(),
-                        peer.peer_fingerprint.clone(),
-                        peer.session_secret,
-                    ) {
-                        if let Ok(offers) = client.list_offers().await {
-                            for offer in offers {
-                                if offer.status != TransferStatus::Proposed {
-                                    continue;
+                    for addr in candidates {
+                        let Ok(client) = ZTransferClient::new(
+                            addr,
+                            identity.clone(),
+                            peer.peer_fingerprint.clone(),
+                            peer.session_secret,
+                        ) else {
+                            continue;
+                        };
+                        match client.list_offers().await {
+                            Ok(offers) => {
+                                if !last_err_log.is_empty() {
+                                    last_err_log.clear();
+                                    tracing::info!(%addr, count = offers.len(), "direct pull watcher connected");
                                 }
-                                let req_id = format!("pull:{}", offer.transfer_id);
-                                {
-                                    let mut seen = seen_pull_offers.lock().unwrap();
-                                    if seen.contains(&req_id) {
+                                for offer in offers {
+                                    if offer.status != TransferStatus::Proposed {
                                         continue;
                                     }
-                                    seen.insert(req_id.clone());
-                                }
-                                if peer.trusted && peer.auto_accept {
-                                    let target_dir = peer
-                                        .default_save_dir
-                                        .as_deref()
-                                        .filter(|s| !s.trim().is_empty())
-                                        .map(PathBuf::from)
-                                        .unwrap_or_else(|| receive_dir.read().unwrap().clone());
-                                    spawn_pull_execution(
-                                        client.clone(),
-                                        store.clone(),
-                                        cancel_flags.clone(),
-                                        offer.transfer_id.clone(),
-                                        target_dir,
-                                    );
-                                } else {
-                                    pending_pull_offers.lock().unwrap().insert(
-                                        req_id.clone(),
-                                        PendingPullOffer {
-                                            transfer_id: offer.transfer_id.clone(),
-                                            host: host.clone(),
-                                            port,
-                                            peer_fp: peer_fp.clone(),
-                                        },
-                                    );
-                                    let mut q = pending_incoming.lock().unwrap();
-                                    if !q.iter().any(|r| r.request_id == req_id) {
-                                        q.push(PendingIncomingTransferView {
-                                            request_id: req_id,
-                                            peer_fingerprint: peer_fp.clone(),
-                                            peer_nickname: peer_nickname.clone(),
-                                            relative_path: offer.manifest.relative_path.clone(),
-                                            size_bytes: offer.manifest.size_bytes,
-                                        });
+                                    let req_id = format!("pull:{}", offer.transfer_id);
+                                    {
+                                        let mut seen = seen_pull_offers.lock().unwrap();
+                                        if seen.contains(&req_id) {
+                                            continue;
+                                        }
+                                        seen.insert(req_id.clone());
                                     }
+                                    if peer.trusted && peer.auto_accept {
+                                        let target_dir = peer
+                                            .default_save_dir
+                                            .as_deref()
+                                            .filter(|s| !s.trim().is_empty())
+                                            .map(PathBuf::from)
+                                            .unwrap_or_else(|| receive_dir.read().unwrap().clone());
+                                        spawn_pull_execution(
+                                            client.clone(),
+                                            store.clone(),
+                                            cancel_flags.clone(),
+                                            offer.transfer_id.clone(),
+                                            target_dir,
+                                        );
+                                    } else {
+                                        pending_pull_offers.lock().unwrap().insert(
+                                            req_id.clone(),
+                                            PendingPullOffer {
+                                                transfer_id: offer.transfer_id.clone(),
+                                                host: addr.ip().to_string(),
+                                                port: addr.port(),
+                                                peer_fp: peer_fp.clone(),
+                                            },
+                                        );
+                                        let mut q = pending_incoming.lock().unwrap();
+                                        if !q.iter().any(|r| r.request_id == req_id) {
+                                            q.push(PendingIncomingTransferView {
+                                                request_id: req_id,
+                                                peer_fingerprint: peer_fp.clone(),
+                                                peer_nickname: peer_nickname.clone(),
+                                                relative_path: offer.manifest.relative_path.clone(),
+                                                size_bytes: offer.manifest.size_bytes,
+                                            });
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                            Err(err) => {
+                                let msg = format!("{addr}: {err}");
+                                if msg != last_err_log {
+                                    last_err_log = msg;
+                                    tracing::debug!(%addr, %err, "direct pull watcher retry");
                                 }
                             }
                         }
@@ -638,14 +676,24 @@ impl ZTransferEngine {
     }
 
     pub fn ble_mfr_beacon_bytes(&self, can_host_ap: bool, can_join_ap: bool) -> Option<Vec<u8>> {
+        self.ble_mfr_beacon_bytes_with_wakeup(can_host_ap, can_join_ap, false)
+    }
+
+    pub fn ble_mfr_beacon_bytes_with_wakeup(
+        &self,
+        can_host_ap: bool,
+        can_join_ap: bool,
+        has_pending_offer: bool,
+    ) -> Option<Vec<u8>> {
         let peers = self.store.list_paired_peers().unwrap_or_default();
         let nick = self.nickname.read().unwrap().clone();
-        encode_ble_mfr_beacon(
+        encode_ble_mfr_beacon_with_wakeup(
             self.discovery.visibility(),
             self.discovery.ephemeral_id(),
             &nick,
             can_host_ap,
             can_join_ap,
+            has_pending_offer,
             self.listen_port(),
             &peers,
             now_unix_secs(),

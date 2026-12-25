@@ -43,6 +43,7 @@ export interface BleDiscoveredPeer {
   trusted_fingerprint?: string;
   can_host_ap: boolean;
   can_join_ap: boolean;
+  has_pending_offer?: boolean;
   https_port: number;
   last_seen_unix: number;
 }

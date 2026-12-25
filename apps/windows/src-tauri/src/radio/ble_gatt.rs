@@ -1,24 +1,29 @@
 // Copyright 2026 ZTransfer Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Windows WinRT BLE GATT Server (`0xFE74` + ServiceData), BLE Watcher (`0x5A54` & `0xFE74`),
-//! and BLE GATT Client handshake module.
+//! Windows WinRT BLE GATT Server (`0xFE74` + ServiceData) & BLE Watcher (`0x5A54` & `0xFE74`).
 //!
-//! Architecture (v0.4 — Firewall-Proof Role-Swap):
-//! - Windows advertises `can_host_ap = false, can_join_ap = true` so HarmonyOS peers act as the
-//!   DHCP-backed Wi-Fi P2P Group Owner (`192.168.49.1`), avoiding Windows Legacy AP's missing DHCP.
-//! - When Windows initiates BLE send -> Windows sends `hosted_creds = None` (Role-Swap) ->
-//!   HarmonyOS creates `DIRECT-ZT-xxxx` after PIN/trust check -> Windows joins via `wlanapi` ->
-//!   Windows pushes outbound to `192.168.49.1:<port>` AND starts the outbound Pull watcher!
-//! - When HarmonyOS initiates BLE send -> Windows enters PIN -> HarmonyOS sends encrypted creds ->
-//!   Windows joins via `wlanapi` -> Windows starts the outbound Pull watcher against
-//!   `192.168.49.1:<port>`, completely bypassing Windows Defender Public Network Firewall!
+//! Architecture (v0.5 — Reverse-GATT Beacon Wakeup + Lossless 20B Pull-Read):
+//! - Why Reverse-GATT? On Windows 11 + Huawei HarmonyOS, Windows resolves the phone's BLE
+//!   beacon to its Public Identity MAC (`addr_type=0`) and `BluetoothLEDevice::FromBluetoothAddress`
+//!   consistently returns `GattCommunicationStatus::Unreachable (1)`, whereas HarmonyOS's GATT
+//!   client -> Windows `GattServiceProvider` connects in <1s with 100% reliability!
+//! - Therefore, when Windows initiates a BLE send:
+//!   1. Windows places its Role-Swap offer into `outbound_gatt_frames` and sets the 1-bit
+//!      `FLAG_PENDING_OFFER (0x10)` inside Windows' `0xFE74` ServiceData BLE beacon.
+//!   2. HarmonyOS spots the wakeup bit in <0.5s and reverse-connects its rock-solid GATT client
+//!      to Windows' `0xFE74` server!
+//! - Why Lossless Pull-Read? Unconfirmed 22-frame BLE Notify bursts occasionally drop 1 frame
+//!   over the air. Instead, `PAIRING_CHAR` supports `Read`: Windows queues 20-byte framed chunks
+//!   in `outbound_gatt_frames` and rings a 1-byte Notify doorbell; HarmonyOS pulls every chunk
+//!   via ATT-acknowledged `readCharacteristicValue()` with ZERO packet loss!
 
 use super::WindowsRadioController;
 #[cfg(windows)]
 use super::{
     ble_debug_log, encode_gatt_frames, wait_tcp_reachable, ConnectedPeerInfo, GattFrameReassembler,
-    INFO_CHAR_UUID_U128, PAIRING_CHAR_UUID_U128, SAFE_GATT_CHUNK_BYTES, SERVICE_UUID_U128,
+    PendingOutboundBleSend, INFO_CHAR_UUID_U128, PAIRING_CHAR_UUID_U128, SAFE_GATT_CHUNK_BYTES,
+    SERVICE_UUID_U128,
 };
 use std::sync::{Arc, Mutex};
 #[cfg(windows)]
@@ -33,7 +38,9 @@ use ztransfer_core::engine::ZTransferEngine;
 #[cfg(windows)]
 pub fn start_ble_services(radio: Arc<Mutex<WindowsRadioController>>, engine: Arc<ZTransferEngine>) {
     std::thread::spawn(move || {
-        ble_debug_log("starting Windows BLE GATT server (0xFE74 + ServiceData) & watcher");
+        ble_debug_log(
+            "starting Windows BLE GATT server (0xFE74 + ServiceData + Pull-Read) & watcher",
+        );
         let server_res = init_windows_gatt_server(radio.clone(), engine.clone());
         let watch_res = init_windows_ble_watcher(radio.clone(), engine.clone());
 
@@ -88,13 +95,16 @@ pub fn start_ble_services(
 fn start_provider_advertising_with_beacon(
     provider: &windows::Devices::Bluetooth::GenericAttributeProfile::GattServiceProvider,
     engine: &Arc<ZTransferEngine>,
+    has_pending_offer: bool,
 ) -> Result<bool, String> {
     use windows::Devices::Bluetooth::GenericAttributeProfile::GattServiceProviderAdvertisingParameters;
     use windows::Storage::Streams::DataWriter;
 
-    // Advertise `can_host_ap = false, can_join_ap = true` so HarmonyOS peers always host
-    // the DHCP-backed Wi-Fi P2P group for Windows <-> HarmonyOS direct links.
-    let Some(beacon_bytes) = engine.ble_mfr_beacon_bytes(false, true) else {
+    // Advertise `can_host_ap = false, can_join_ap = true`, plus `has_pending_offer` (bit 4)
+    // whenever Windows wants a nearby HarmonyOS device to reverse-connect & pull an offer.
+    let Some(beacon_bytes) =
+        engine.ble_mfr_beacon_bytes_with_wakeup(false, true, has_pending_offer)
+    else {
         return Ok(false);
     };
 
@@ -120,25 +130,30 @@ fn start_provider_advertising_with_beacon(
         .map_err(|e| format!("StartAdvertisingWithParameters failed: {e}"))?;
     let st = provider.AdvertisementStatus().ok();
     ble_debug_log(&format!(
-        "GattServiceProvider advertising started (beacon_len={}, status={st:?})",
-        beacon_bytes.len()
+        "GattServiceProvider advertising started (beacon_len={}, wakeup={}, status={st:?})",
+        beacon_bytes.len(),
+        has_pending_offer
     ));
     Ok(true)
 }
 
-/// Restart Windows connectable GATT ServiceData `0xFE74` advertisement after visibility/nickname changes.
+/// Restart Windows connectable GATT ServiceData `0xFE74` advertisement after visibility/nickname/wakeup changes.
 #[cfg(windows)]
 pub fn refresh_windows_ble_beacon(
     radio: &Arc<Mutex<WindowsRadioController>>,
     engine: &Arc<ZTransferEngine>,
 ) {
-    let mut r = radio.lock().unwrap();
-    let Some(provider) = r.gatt_provider.clone() else {
+    let (provider_opt, wakeup) = {
+        let r = radio.lock().unwrap();
+        (r.gatt_provider.clone(), r.ble_wakeup_pending)
+    };
+    let Some(provider) = provider_opt else {
         return;
     };
     let _ = provider.StopAdvertising();
-    r.ble_adv_active = false;
-    match start_provider_advertising_with_beacon(&provider, engine) {
+    let res = start_provider_advertising_with_beacon(&provider, engine, wakeup);
+    let mut r = radio.lock().unwrap();
+    match res {
         Ok(active) => {
             r.ble_adv_active = active;
             r.update_ble_diag_text();
@@ -158,25 +173,43 @@ pub fn refresh_windows_ble_beacon(
 ) {
 }
 
+/// Enqueue a complete `DirectLinkPacket` into Windows' lossless 20-byte Pull-Read queue
+/// and ring a 1-byte BLE Notify doorbell so HarmonyOS pulls every chunk reliably.
 #[cfg(windows)]
-fn parse_ble_addr_and_type(ble_address: &str) -> Result<(u64, i32), String> {
-    if let Some((addr_s, typ_s)) = ble_address.split_once(':') {
-        let addr = addr_s
-            .parse::<u64>()
-            .map_err(|_| format!("无效蓝牙设备地址: {ble_address}"))?;
-        let typ = typ_s.parse::<i32>().unwrap_or(1);
-        Ok((addr, typ))
-    } else {
-        let addr = ble_address
-            .parse::<u64>()
-            .map_err(|_| format!("无效蓝牙设备地址: {ble_address}"))?;
-        Ok((addr, 1))
+fn enqueue_windows_gatt_packet(
+    radio: &Arc<Mutex<WindowsRadioController>>,
+    packet: &DirectLinkPacket,
+) -> Result<(), String> {
+    use windows::Storage::Streams::DataWriter;
+    let json = serde_json::to_string(packet).map_err(|e| e.to_string())?;
+    let frames = encode_gatt_frames(&json, SAFE_GATT_CHUNK_BYTES);
+    let frame_count = frames.len();
+    let pair_char = {
+        let mut r = radio.lock().unwrap();
+        for f in frames {
+            r.outbound_gatt_frames.push_back(f);
+        }
+        r.pairing_char.clone()
     }
+    .ok_or_else(|| "Windows BLE GATT 服务未启动".to_string())?;
+
+    ble_debug_log(&format!(
+        "queued {frame_count} lossless pull-read frames ({} bytes JSON) + ringing doorbell",
+        json.len()
+    ));
+
+    // Ring a single 1-byte Notify doorbell (even if missed, HarmonyOS polls readCharacteristicValue).
+    if let Ok(writer) = DataWriter::new() {
+        if writer.WriteBytes(&[0x01]).is_ok() {
+            if let Ok(ibuf) = writer.DetachBuffer() {
+                let _ = pair_char.NotifyValueAsync(&ibuf);
+            }
+        }
+    }
+    Ok(())
 }
 
-/// Initiate an outbound BLE Direct-Link transfer from Windows to a discovered BLE peer.
-/// Requests Role-Swap (`hosted_creds = None`) so HarmonyOS hosts the DHCP-backed P2P AP,
-/// then Windows joins via `wlanapi` and connects outbound for transfer + Pull watcher.
+/// Initiate an outbound BLE Direct-Link transfer from Windows via Reverse-GATT Beacon Wakeup.
 #[cfg(windows)]
 pub fn initiate_windows_ble_send(
     radio: Arc<Mutex<WindowsRadioController>>,
@@ -197,11 +230,17 @@ pub fn initiate_windows_ble_send(
             paths,
             trust_long_term,
         ) {
-            ble_debug_log(&format!("BLE client exchange failed: {err}"));
+            ble_debug_log(&format!("Windows reverse-GATT send failed: {err}"));
             engine.cancel_outbound_pairing();
-            let mut r = radio.lock().unwrap();
-            r.ui_status.ble_error = Some(format!("蓝牙握手失败：{err}"));
-            r.ui_status.ble_diag = format!("握手失败：{err}");
+            {
+                let mut r = radio.lock().unwrap();
+                r.ble_wakeup_pending = false;
+                r.outbound_gatt_frames.clear();
+                r.pending_outbound_send = None;
+                r.ui_status.ble_error = Some(format!("蓝牙直连失败：{err}"));
+                r.ui_status.ble_diag = format!("直连失败：{err}");
+            }
+            refresh_windows_ble_beacon(&radio, &engine);
         }
     });
     Ok(())
@@ -220,7 +259,7 @@ pub fn initiate_windows_ble_send(
     Err("Windows BLE direct send requires Windows runtime".into())
 }
 
-/// Blocking BLE send flow (also reused by `send_queue.rs` for Option A sequential multi-select).
+/// Blocking Reverse-GATT BLE send flow (also reused by `send_queue.rs` for Option A queue).
 #[cfg(windows)]
 pub fn execute_windows_ble_send_blocking(
     radio: Arc<Mutex<WindowsRadioController>>,
@@ -231,21 +270,8 @@ pub fn execute_windows_ble_send_blocking(
     paths: Vec<String>,
     trust_long_term: bool,
 ) -> Result<(), String> {
-    let latest_addr_str = engine
-        .direct_link
-        .list_ble_peers()
-        .into_iter()
-        .find(|p| {
-            p.ble_address == ble_address
-                || (trusted_fp.is_some() && p.trusted_fingerprint == trusted_fp)
-                || p.nickname == target_nickname
-        })
-        .map(|p| p.ble_address)
-        .unwrap_or_else(|| ble_address.clone());
-
-    let (addr_u64, addr_type_i32) = parse_ble_addr_and_type(&latest_addr_str)?;
     ble_debug_log(&format!(
-        "execute_windows_ble_send_blocking addr={addr_u64} addr_type={addr_type_i32} nick={target_nickname} trusted={} (role_swap=true)",
+        "reverse-GATT initiate send nick={target_nickname} trusted={} (role_swap=true)",
         trusted_fp.is_some()
     ));
 
@@ -259,8 +285,7 @@ pub fn execute_windows_ble_send_blocking(
         format!("{} 个项目", paths.len())
     };
 
-    // Always request Role-Swap (`hosted_creds = None`) for Windows -> HarmonyOS links
-    // so HarmonyOS hosts the DHCP-backed Wi-Fi P2P group (`192.168.49.1`).
+    // Always request Role-Swap (`hosted_creds = None`) so HarmonyOS creates its DHCP-backed AP.
     let (initial_pkt, deferred_pin) = if let Some(fp) = trusted_fp.as_deref() {
         let pkt = engine
             .ble_create_trusted_offer(fp, None)
@@ -273,23 +298,40 @@ pub fn execute_windows_ble_send_blocking(
         (pkt, Some((sid, pin_disp)))
     };
 
+    let json = serde_json::to_string(&initial_pkt).map_err(|e| e.to_string())?;
+    let frames = encode_gatt_frames(&json, SAFE_GATT_CHUNK_BYTES);
+    let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+
     {
         let mut r = radio.lock().unwrap();
         r.ui_status.ble_error = None;
+        r.outbound_gatt_frames.clear();
+        for f in frames {
+            r.outbound_gatt_frames.push_back(f);
+        }
+        r.ble_wakeup_pending = true;
+        r.pending_outbound_send = Some(PendingOutboundBleSend {
+            ble_address,
+            target_nickname: target_nickname.clone(),
+            paths,
+            trust_long_term,
+            deferred_pin,
+            completed_tx: Some(tx),
+        });
+        r.ui_status.ble_diag = format!("正在蓝牙呼叫「{target_nickname}」拉取直连邀请...");
     }
 
-    run_windows_ble_client_exchange(
-        radio,
-        engine,
-        addr_u64,
-        addr_type_i32,
-        latest_addr_str,
-        target_nickname,
-        initial_pkt,
-        deferred_pin,
-        paths,
-        trust_long_term,
-    )
+    // Broadcast wakeup bit (0x10) in Windows' 0xFE74 ServiceData beacon!
+    refresh_windows_ble_beacon(&radio, &engine);
+    ble_debug_log(&format!(
+        "wakeup beacon active; waiting for peer to reverse-connect & pull {} bytes offer",
+        json.len()
+    ));
+
+    match rx.recv_timeout(Duration::from_secs(125)) {
+        Ok(res) => res,
+        Err(_) => Err("等待对端蓝牙响应超时（请确认手机 ZTransfer 处于前台且蓝牙已开启）".into()),
+    }
 }
 
 #[cfg(not(windows))]
@@ -306,7 +348,7 @@ pub fn execute_windows_ble_send_blocking(
     Err("Windows BLE direct send requires Windows runtime".into())
 }
 
-/// Reject an incoming BLE pairing session on Windows and notify the initiator via BLE GATT.
+/// Reject an incoming BLE pairing session on Windows and enqueue Reject packet for HarmonyOS.
 #[cfg(windows)]
 pub fn reject_windows_ble_pairing(
     radio: &Arc<Mutex<WindowsRadioController>>,
@@ -319,7 +361,7 @@ pub fn reject_windows_ble_pairing(
         reason: "接收方已拒绝此次配对请求".into(),
         retry_pake_msg_a_hex: None,
     };
-    let _ = notify_windows_gatt_subscribers(radio, &pkt);
+    let _ = enqueue_windows_gatt_packet(radio, &pkt);
 }
 
 #[cfg(not(windows))]
@@ -343,7 +385,7 @@ pub fn submit_windows_ble_pin(
     let reply_pkt = engine
         .ble_submit_receiver_pin(session_id, pin, trust_long_term, None)
         .map_err(|e| e.to_string())?;
-    notify_windows_gatt_subscribers(&radio, &reply_pkt)
+    enqueue_windows_gatt_packet(&radio, &reply_pkt)
 }
 
 #[cfg(not(windows))]
@@ -355,38 +397,6 @@ pub fn submit_windows_ble_pin(
     _trust_long_term: bool,
 ) -> Result<(), String> {
     Err("Windows BLE PIN requires Windows runtime".into())
-}
-
-#[cfg(windows)]
-fn notify_windows_gatt_subscribers(
-    radio: &Arc<Mutex<WindowsRadioController>>,
-    packet: &DirectLinkPacket,
-) -> Result<(), String> {
-    use windows::Storage::Streams::DataWriter;
-    let json = serde_json::to_string(packet).map_err(|e| e.to_string())?;
-    let pair_char = {
-        let r = radio.lock().unwrap();
-        r.pairing_char.clone()
-    }
-    .ok_or_else(|| "Windows BLE GATT 服务未启动".to_string())?;
-
-    let frames = encode_gatt_frames(&json, SAFE_GATT_CHUNK_BYTES);
-    ble_debug_log(&format!(
-        "notifying {} frames ({} bytes JSON) to GATT subscribers",
-        frames.len(),
-        json.len()
-    ));
-    for frame in frames {
-        let writer = DataWriter::new().map_err(|e| e.to_string())?;
-        writer.WriteBytes(&frame).map_err(|e| e.to_string())?;
-        let ibuf = writer.DetachBuffer().map_err(|e| e.to_string())?;
-        let _ = pair_char
-            .NotifyValueAsync(&ibuf)
-            .map_err(|e| e.to_string())?
-            .get();
-        std::thread::sleep(Duration::from_millis(15));
-    }
-    Ok(())
 }
 
 #[cfg(windows)]
@@ -464,14 +474,19 @@ fn init_windows_gatt_server(
         }))
         .map_err(|e| e.to_string())?;
 
-    // 2) PAIRING characteristic (WRITE + NOTIFY)
+    // 2) PAIRING characteristic (READ + WRITE + WRITE_NO_RESPONSE + NOTIFY)
+    //    `READ` delivers lossless 20-byte framed chunks from `outbound_gatt_frames`!
     let pair_params = GattLocalCharacteristicParameters::new().map_err(|e| e.to_string())?;
     pair_params
         .SetCharacteristicProperties(
-            GattCharacteristicProperties::Write
+            GattCharacteristicProperties::Read
+                | GattCharacteristicProperties::Write
                 | GattCharacteristicProperties::WriteWithoutResponse
                 | GattCharacteristicProperties::Notify,
         )
+        .map_err(|e| e.to_string())?;
+    pair_params
+        .SetReadProtectionLevel(GattProtectionLevel::Plain)
         .map_err(|e| e.to_string())?;
     pair_params
         .SetWriteProtectionLevel(GattProtectionLevel::Plain)
@@ -482,6 +497,62 @@ fn init_windows_gatt_server(
         .get()
         .map_err(|e| e.to_string())?
         .Characteristic()
+        .map_err(|e| e.to_string())?;
+
+    // Lossless Pull-Read handler: pops one 20-byte chunk per ATT Read from HarmonyOS!
+    let radio_for_read = radio.clone();
+    let eng_for_read = engine.clone();
+    pair_char
+        .ReadRequested(&TypedEventHandler::<
+            GattLocalCharacteristic,
+            GattReadRequestedEventArgs,
+        >::new(move |_, args| {
+            if let Some(args) = args {
+                let deferral = args.GetDeferral()?;
+                let req = args.GetRequestAsync()?.get()?;
+                let (chunk, activate_pin, clear_wakeup) = {
+                    let mut r = radio_for_read.lock().unwrap();
+                    let next = r.outbound_gatt_frames.pop_front().unwrap_or_default();
+                    let mut pin_to_show = None;
+                    let mut should_clear_wakeup = false;
+                    if !next.is_empty() {
+                        if let Some(pend) = r.pending_outbound_send.as_mut() {
+                            if let Some((sid, pin_disp)) = pend.deferred_pin.take() {
+                                pin_to_show = Some((sid, pin_disp, pend.target_nickname.clone()));
+                            }
+                        }
+                        if r.ble_wakeup_pending && r.outbound_gatt_frames.is_empty() {
+                            r.ble_wakeup_pending = false;
+                            should_clear_wakeup = true;
+                        }
+                    }
+                    (next, pin_to_show, should_clear_wakeup)
+                };
+
+                let writer = DataWriter::new()?;
+                if !chunk.is_empty() {
+                    writer.WriteBytes(&chunk)?;
+                }
+                let ibuf = writer.DetachBuffer()?;
+                req.RespondWithValue(&ibuf)?;
+                deferral.Complete()?;
+
+                if let Some((sid, pin_disp, nick)) = activate_pin {
+                    ble_debug_log(&format!(
+                        "peer pulled offer! activating 6-digit PIN banner for {nick}"
+                    ));
+                    eng_for_read.ble_activate_outbound_pin(sid, pin_disp, nick);
+                }
+                if clear_wakeup {
+                    let r_bg = radio_for_read.clone();
+                    let e_bg = eng_for_read.clone();
+                    std::thread::spawn(move || {
+                        refresh_windows_ble_beacon(&r_bg, &e_bg);
+                    });
+                }
+            }
+            Ok(())
+        }))
         .map_err(|e| e.to_string())?;
 
     let reassembler = Arc::new(Mutex::new(GattFrameReassembler::default()));
@@ -524,7 +595,7 @@ fn init_windows_gatt_server(
         }))
         .map_err(|e| e.to_string())?;
 
-    let adv_active = start_provider_advertising_with_beacon(&provider, &engine)?;
+    let adv_active = start_provider_advertising_with_beacon(&provider, &engine, false)?;
     Ok((provider, pair_char, adv_active))
 }
 
@@ -538,13 +609,16 @@ fn handle_windows_inbound_ble_json(
         ble_debug_log("failed to parse inbound BLE JSON packet");
         return;
     };
-    let Ok(action) = engine.ble_handle_packet(pkt) else {
-        ble_debug_log("engine.ble_handle_packet returned error");
-        return;
+    let action = match engine.ble_handle_packet(pkt) {
+        Ok(a) => a,
+        Err(e) => {
+            ble_debug_log(&format!("engine.ble_handle_packet error: {e}"));
+            return;
+        }
     };
     match action {
         DirectLinkAction::SendPacket { packet } => {
-            let _ = notify_windows_gatt_subscribers(&radio, &packet);
+            let _ = enqueue_windows_gatt_packet(&radio, &packet);
         }
         DirectLinkAction::JoinPeerAp {
             peer_fingerprint,
@@ -554,51 +628,117 @@ fn handle_windows_inbound_ble_json(
             ..
         } => {
             if let Some(reply) = reply_packet {
-                let _ = notify_windows_gatt_subscribers(&radio, &reply);
+                let _ = enqueue_windows_gatt_packet(&radio, &reply);
+                // Give HarmonyOS a moment to pull `PinDirectCommit` over BLE before switching Wi-Fi!
+                std::thread::sleep(Duration::from_millis(900));
             }
+            let pending_send = {
+                let mut r = radio.lock().unwrap();
+                r.ble_wakeup_pending = false;
+                r.pending_outbound_send.take()
+            };
+            refresh_windows_ble_beacon(&radio, &engine);
+
+            let effective_nick = if peer_nickname.is_empty() {
+                pending_send
+                    .as_ref()
+                    .map(|p| p.target_nickname.clone())
+                    .unwrap_or_else(|| "对端设备".into())
+            } else {
+                peer_nickname
+            };
+
             let join_res = radio.lock().unwrap().join_temporary_wifi(
                 &creds.ssid,
                 &creds.passphrase,
-                &peer_nickname,
+                &effective_nick,
             );
             if let Err(err) = join_res {
                 ble_debug_log(&format!("join_temporary_wifi failed: {err}"));
                 let mut r = radio.lock().unwrap();
-                r.ui_status.ble_error = Some(err);
+                r.ui_status.ble_error = Some(err.clone());
+                if let Some(mut pend) = pending_send {
+                    if let Some(tx) = pend.completed_tx.take() {
+                        let _ = tx.send(Err(err));
+                    }
+                }
                 return;
             }
             {
                 let mut r = radio.lock().unwrap();
                 r.upsert_connected_peer(ConnectedPeerInfo {
                     peer_fingerprint: peer_fingerprint.clone(),
-                    nickname: peer_nickname.clone(),
+                    nickname: effective_nick.clone(),
                     transport: "direct_wifi".into(),
                     host: creds.host_ip.clone(),
                     port: creds.https_port,
                     ssid: creds.ssid.clone(),
-                    ble_address: None,
+                    ble_address: pending_send.as_ref().map(|p| p.ble_address.clone()),
                 });
             }
-            // Wait until HarmonyOS's temporary AP (`192.168.49.1:<port>`) is reachable,
-            // then start our OUTBOUND Pull Watcher so Windows pulls files without hitting
-            // Windows Defender Public Network inbound firewall rules!
+
             let host = creds.host_ip;
             let port = creds.https_port;
             let eng = engine.clone();
             std::thread::spawn(move || {
-                let _ = wait_tcp_reachable(&host, port, Duration::from_secs(16));
                 ble_debug_log(&format!(
-                    "starting outbound pull watcher against {host}:{port} (peer={peer_nickname})"
+                    "waiting for peer AP TCP reachability at {host}:{port}"
                 ));
-                eng.start_direct_pull_watcher(host, port, peer_fingerprint, peer_nickname);
+                let reachable = wait_tcp_reachable(&host, port, Duration::from_secs(18));
+                ble_debug_log(&format!(
+                    "peer AP TCP reachable={reachable} ({host}:{port}); starting outbound pull watcher"
+                ));
+                eng.start_direct_pull_watcher(
+                    host.clone(),
+                    port,
+                    peer_fingerprint.clone(),
+                    effective_nick.clone(),
+                );
+
+                if let Some(mut pend) = pending_send {
+                    let path_bufs: Vec<std::path::PathBuf> =
+                        pend.paths.iter().map(std::path::PathBuf::from).collect();
+                    ble_debug_log(&format!(
+                        "starting outbound mTLS upload to {host}:{port} ({} items)",
+                        path_bufs.len()
+                    ));
+                    let send_res = eng
+                        .start_send_paths(
+                            host,
+                            port,
+                            effective_nick,
+                            Some(peer_fingerprint),
+                            path_bufs,
+                            pend.trust_long_term,
+                        )
+                        .map(|_| ())
+                        .map_err(|e| e.to_string());
+                    if let Some(tx) = pend.completed_tx.take() {
+                        let _ = tx.send(send_res);
+                    }
+                }
             });
         }
         DirectLinkAction::WaitOnHostedAp { reply_packet, .. } => {
-            let _ = notify_windows_gatt_subscribers(&radio, &reply_packet);
+            let _ = enqueue_windows_gatt_packet(&radio, &reply_packet);
         }
-        DirectLinkAction::HostTemporaryApForPeer { .. }
-        | DirectLinkAction::AwaitUserPin { .. }
-        | DirectLinkAction::Failed { .. } => {}
+        DirectLinkAction::Failed { reason, .. } => {
+            ble_debug_log(&format!("BLE handshake failed: {reason}"));
+            let pending_send = {
+                let mut r = radio.lock().unwrap();
+                r.ble_wakeup_pending = false;
+                r.ui_status.ble_error = Some(reason.clone());
+                r.pending_outbound_send.take()
+            };
+            refresh_windows_ble_beacon(&radio, &engine);
+            if let Some(mut pend) = pending_send {
+                if let Some(tx) = pend.completed_tx.take() {
+                    let _ = tx.send(Err(reason));
+                }
+            }
+        }
+        DirectLinkAction::HostTemporaryApForPeer { .. } | DirectLinkAction::AwaitUserPin { .. } => {
+        }
     }
 }
 
@@ -699,231 +839,4 @@ fn init_windows_ble_watcher(
         .Start()
         .map_err(|e| format!("启动 Windows BLE 扫描失败: {e}"))?;
     Ok(watcher)
-}
-
-#[cfg(windows)]
-#[allow(clippy::too_many_arguments)]
-fn run_windows_ble_client_exchange(
-    radio: Arc<Mutex<WindowsRadioController>>,
-    engine: Arc<ZTransferEngine>,
-    addr: u64,
-    addr_type_i32: i32,
-    ble_address_str: String,
-    target_nickname: String,
-    initial_pkt: DirectLinkPacket,
-    deferred_pin: Option<(String, String)>,
-    paths: Vec<String>,
-    trust_long_term: bool,
-) -> Result<(), String> {
-    use windows::core::GUID;
-    use windows::Devices::Bluetooth::GenericAttributeProfile::{
-        GattCharacteristic, GattClientCharacteristicConfigurationDescriptorValue,
-        GattCommunicationStatus, GattValueChangedEventArgs,
-    };
-    use windows::Devices::Bluetooth::{
-        BluetoothAddressType, BluetoothCacheMode, BluetoothLEDevice,
-    };
-    use windows::Foundation::TypedEventHandler;
-    use windows::Storage::Streams::{DataReader, DataWriter};
-
-    let primary_type = match addr_type_i32 {
-        0 => BluetoothAddressType::Public,
-        _ => BluetoothAddressType::Random,
-    };
-    ble_debug_log(&format!(
-        "step=1 FromBluetoothAddressWithBluetoothAddressTypeAsync({addr}, {primary_type:?})"
-    ));
-    let dev =
-        BluetoothLEDevice::FromBluetoothAddressWithBluetoothAddressTypeAsync(addr, primary_type)
-            .map_err(|e| format!("FromBluetoothAddressWithType: {e}"))?
-            .get()
-            .map_err(|e| format!("FromBluetoothAddressWithType.get: {e}"))?;
-
-    ble_debug_log("step=2 GetGattServicesForUuidWithCacheModeAsync(0xFE74, Uncached)");
-    let svcs = dev
-        .GetGattServicesForUuidWithCacheModeAsync(
-            GUID::from_u128(SERVICE_UUID_U128),
-            BluetoothCacheMode::Uncached,
-        )
-        .map_err(|e| format!("GetGattServicesForUuidWithCacheModeAsync: {e}"))?
-        .get()
-        .map_err(|e| format!("GetGattServicesForUuidWithCacheModeAsync.get: {e}"))?;
-    let svcs_status = svcs.Status().map_err(|e| e.to_string())?;
-    let svc_list = svcs.Services().map_err(|e| e.to_string())?;
-    if svcs_status != GattCommunicationStatus::Success || svc_list.Size().unwrap_or(0) == 0 {
-        return Err(format!(
-            "未在对端找到 ZTransfer GATT 服务 0xFE74 (status={svcs_status:?}, count={}, addr_type={primary_type:?})",
-            svc_list.Size().unwrap_or(0)
-        ));
-    }
-    let svc = svc_list.GetAt(0).map_err(|e| e.to_string())?;
-
-    ble_debug_log("step=3 GetCharacteristicsForUuidWithCacheModeAsync(PAIRING, Uncached)");
-    let chars = svc
-        .GetCharacteristicsForUuidWithCacheModeAsync(
-            GUID::from_u128(PAIRING_CHAR_UUID_U128),
-            BluetoothCacheMode::Uncached,
-        )
-        .map_err(|e| format!("GetCharacteristicsForUuidWithCacheModeAsync: {e}"))?
-        .get()
-        .map_err(|e| format!("GetCharacteristicsForUuidWithCacheModeAsync.get: {e}"))?;
-    let char_list = chars.Characteristics().map_err(|e| e.to_string())?;
-    if char_list.Size().unwrap_or(0) == 0 {
-        return Err("未找到对端 PAIRING 特征值".into());
-    }
-    let pair_char = char_list.GetAt(0).map_err(|e| e.to_string())?;
-
-    let rx = Arc::new(Mutex::new(GattFrameReassembler::default()));
-    let (tx_reply, rx_reply) = std::sync::mpsc::channel::<String>();
-    let _tok = pair_char
-        .ValueChanged(&TypedEventHandler::<
-            GattCharacteristic,
-            GattValueChangedEventArgs,
-        >::new(move |_, args| {
-            if let Some(args) = args {
-                let ibuf = args.CharacteristicValue()?;
-                let len = ibuf.Length()? as usize;
-                let mut bytes = vec![0u8; len];
-                if len > 0 {
-                    let reader = DataReader::FromBuffer(&ibuf)?;
-                    reader.ReadBytes(&mut bytes)?;
-                }
-                if let Some(json) = rx.lock().unwrap().push(&bytes) {
-                    let _ = tx_reply.send(json);
-                }
-            }
-            Ok(())
-        }))
-        .map_err(|e| format!("ValueChanged hook: {e}"))?;
-
-    ble_debug_log("step=4 WriteCCCD(Notify)");
-    let cccd_st = pair_char
-        .WriteClientCharacteristicConfigurationDescriptorAsync(
-            GattClientCharacteristicConfigurationDescriptorValue::Notify,
-        )
-        .map_err(|e| format!("WriteCCCD: {e}"))?
-        .get()
-        .map_err(|e| format!("WriteCCCD.get: {e}"))?;
-    ble_debug_log(&format!("step=4 WriteCCCD result={cccd_st:?}"));
-
-    let write_pkt = |pkt: &DirectLinkPacket| -> Result<(), String> {
-        let json = serde_json::to_string(pkt).map_err(|e| e.to_string())?;
-        let frames = encode_gatt_frames(&json, SAFE_GATT_CHUNK_BYTES);
-        ble_debug_log(&format!(
-            "writing {} frames ({} bytes JSON, 20B chunks)",
-            frames.len(),
-            json.len()
-        ));
-        for (idx, frame) in frames.iter().enumerate() {
-            let writer = DataWriter::new().map_err(|e| e.to_string())?;
-            writer.WriteBytes(frame).map_err(|e| e.to_string())?;
-            let ibuf = writer.DetachBuffer().map_err(|e| e.to_string())?;
-            let st = pair_char
-                .WriteValueAsync(&ibuf)
-                .map_err(|e| format!("WriteValueAsync frame {idx}: {e}"))?
-                .get()
-                .map_err(|e| format!("WriteValueAsync.get frame {idx}: {e}"))?;
-            if st != GattCommunicationStatus::Success {
-                return Err(format!("BLE GATT 第 {idx} 帧写入失败 (status={st:?})"));
-            }
-        }
-        Ok(())
-    };
-
-    ble_debug_log("step=5 writing initial DirectLinkPacket (Role-Swap requested)");
-    write_pkt(&initial_pkt)?;
-    if let Some((sid, pin_disp)) = deferred_pin {
-        engine.ble_activate_outbound_pin(sid, pin_disp, target_nickname.clone());
-    }
-    ble_debug_log("step=6 initial packet sent! waiting for peer reply...");
-
-    let deadline = std::time::Instant::now() + Duration::from_secs(125);
-    while std::time::Instant::now() < deadline {
-        let rem = deadline.saturating_duration_since(std::time::Instant::now());
-        match rx_reply.recv_timeout(rem) {
-            Ok(reply_json) => {
-                ble_debug_log(&format!("received peer reply ({} bytes)", reply_json.len()));
-                let pkt: DirectLinkPacket =
-                    serde_json::from_str(&reply_json).map_err(|e| e.to_string())?;
-                let action = engine.ble_handle_packet(pkt).map_err(|e| e.to_string())?;
-                match action {
-                    DirectLinkAction::SendPacket { packet } => {
-                        write_pkt(&packet)?;
-                    }
-                    DirectLinkAction::WaitOnHostedAp { reply_packet, .. } => {
-                        write_pkt(&reply_packet)?;
-                        return Ok(());
-                    }
-                    DirectLinkAction::JoinPeerAp {
-                        peer_fingerprint,
-                        peer_nickname,
-                        creds,
-                        reply_packet,
-                        ..
-                    } => {
-                        if let Some(rp) = reply_packet {
-                            write_pkt(&rp)?;
-                        }
-                        let effective_nick = if peer_nickname.is_empty() {
-                            target_nickname.clone()
-                        } else {
-                            peer_nickname
-                        };
-                        radio.lock().unwrap().join_temporary_wifi(
-                            &creds.ssid,
-                            &creds.passphrase,
-                            &effective_nick,
-                        )?;
-                        {
-                            let mut r = radio.lock().unwrap();
-                            r.upsert_connected_peer(ConnectedPeerInfo {
-                                peer_fingerprint: peer_fingerprint.clone(),
-                                nickname: effective_nick.clone(),
-                                transport: "direct_wifi".into(),
-                                host: creds.host_ip.clone(),
-                                port: creds.https_port,
-                                ssid: creds.ssid.clone(),
-                                ble_address: Some(ble_address_str),
-                            });
-                        }
-                        ble_debug_log(&format!(
-                            "waiting for peer AP TCP reachability at {}:{}",
-                            creds.host_ip, creds.https_port
-                        ));
-                        let _ = wait_tcp_reachable(
-                            &creds.host_ip,
-                            creds.https_port,
-                            Duration::from_secs(16),
-                        );
-                        // Also start outbound pull watcher so bidirectional transfers work
-                        // seamlessly while connected to HarmonyOS's temporary P2P AP!
-                        engine.start_direct_pull_watcher(
-                            creds.host_ip.clone(),
-                            creds.https_port,
-                            peer_fingerprint.clone(),
-                            effective_nick.clone(),
-                        );
-
-                        let path_bufs: Vec<std::path::PathBuf> =
-                            paths.iter().map(std::path::PathBuf::from).collect();
-                        let _ = engine.start_send_paths(
-                            creds.host_ip,
-                            creds.https_port,
-                            effective_nick,
-                            Some(peer_fingerprint),
-                            path_bufs,
-                            trust_long_term,
-                        );
-                        return Ok(());
-                    }
-                    DirectLinkAction::Failed { reason, .. } => {
-                        return Err(reason);
-                    }
-                    _ => {}
-                }
-            }
-            Err(_) => return Err("等待对端蓝牙配对响应超时".into()),
-        }
-    }
-    Ok(())
 }

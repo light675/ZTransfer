@@ -269,6 +269,7 @@ fn cancel_outbound_pairing(state: State<'_, DesktopState>) {
     state.engine.cancel_outbound_pairing();
     state.engine.stop_direct_pull_watcher();
     state.radio.lock().unwrap().close_session_network();
+    refresh_windows_ble_beacon(&state.radio, &state.engine);
 }
 
 #[tauri::command]

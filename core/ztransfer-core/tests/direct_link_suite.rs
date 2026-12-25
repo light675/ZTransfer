@@ -346,6 +346,33 @@ fn test_compact_ble_mfr_beacon_zero_connect_discovery_and_privacy() {
     .unwrap();
     assert!(trusted_seen.trusted);
     assert_eq!(trusted_seen.nickname, "天选6Pro");
+    assert!(!trusted_seen.has_pending_offer);
+
+    // 3) Reverse-GATT Beacon Wakeup bit (bit 4) survives compact 22-byte encoding/decoding
+    let wakeup_bytes = ztransfer_core::direct_link::encode_ble_mfr_beacon_with_wakeup(
+        VisibilityMode::Invisible,
+        "1122334455667788",
+        "WinDesktop",
+        false,
+        true,
+        true,
+        51234,
+        &[],
+        now,
+    )
+    .unwrap();
+    let decoded_wakeup = decode_ble_mfr_beacon(
+        &wakeup_bytes,
+        "AA:BB:CC:DD:EE:FF",
+        -45,
+        "9988776655443322",
+        &[],
+        now,
+    )
+    .unwrap();
+    assert!(decoded_wakeup.has_pending_offer);
+    assert!(!decoded_wakeup.can_host_ap);
+    assert!(decoded_wakeup.can_join_ap);
 }
 
 #[tokio::test]

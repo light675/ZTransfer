@@ -72,6 +72,8 @@ pub struct BleDiscoveredPeer {
     pub trusted_fingerprint: Option<String>,
     pub can_host_ap: bool,
     pub can_join_ap: bool,
+    #[serde(default)]
+    pub has_pending_offer: bool,
     pub https_port: u16,
     pub last_seen_unix: i64,
 }
@@ -373,6 +375,7 @@ pub fn evaluate_ble_peer(
             trusted_fingerprint: Some(peer.peer_fingerprint.clone()),
             can_host_ap: info.can_host_ap,
             can_join_ap: info.can_join_ap,
+            has_pending_offer: false,
             https_port: info.https_port,
             last_seen_unix: now_unix,
         }),
@@ -388,6 +391,7 @@ pub fn evaluate_ble_peer(
             trusted_fingerprint: None,
             can_host_ap: info.can_host_ap,
             can_join_ap: info.can_join_ap,
+            has_pending_offer: false,
             https_port: info.https_port,
             last_seen_unix: now_unix,
         }),
@@ -430,16 +434,49 @@ pub fn encode_ble_mfr_beacon(
     trusted_peers: &[PairedPeer],
     now_unix: i64,
 ) -> Option<Vec<u8>> {
-    if mode == VisibilityMode::Invisible {
+    encode_ble_mfr_beacon_with_wakeup(
+        mode,
+        ephemeral_id,
+        nickname,
+        can_host_ap,
+        can_join_ap,
+        false,
+        https_port,
+        trusted_peers,
+        now_unix,
+    )
+}
+
+/// Same compact 10..=22 byte BLE beacon with `bit 4 (0x10)` signaling `has_pending_offer`
+/// so a mobile peer (e.g. HarmonyOS) immediately reverse-connects its BLE GATT client to
+/// pull the desktop's pending send offer without desktop ever needing `FromBluetoothAddress`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_ble_mfr_beacon_with_wakeup(
+    mode: VisibilityMode,
+    ephemeral_id: &str,
+    nickname: &str,
+    can_host_ap: bool,
+    can_join_ap: bool,
+    has_pending_offer: bool,
+    https_port: u16,
+    trusted_peers: &[PairedPeer],
+    now_unix: i64,
+) -> Option<Vec<u8>> {
+    if mode == VisibilityMode::Invisible && !has_pending_offer {
         return None;
     }
+    let effective_mode = if mode == VisibilityMode::Invisible {
+        VisibilityMode::Everyone
+    } else {
+        mode
+    };
     let ephem_raw = hex::decode(ephemeral_id).unwrap_or_default();
     let mut ephem4 = [0u8; 4];
     for (i, b) in ephem_raw.iter().take(4).enumerate() {
         ephem4[i] = *b;
     }
 
-    let mut flags: u8 = match mode {
+    let mut flags: u8 = match effective_mode {
         VisibilityMode::Everyone => 0x00,
         VisibilityMode::TrustedOnly => 0x01,
         VisibilityMode::Invisible => return None,
@@ -450,6 +487,9 @@ pub fn encode_ble_mfr_beacon(
     if can_join_ap {
         flags |= 0x08;
     }
+    if has_pending_offer {
+        flags |= 0x10;
+    }
 
     let mut out = Vec::with_capacity(BLE_MFR_HEADER_LEN + BLE_MFR_MAX_PAYLOAD_LEN);
     out.extend_from_slice(&BLE_MFR_MAGIC);
@@ -458,7 +498,7 @@ pub fn encode_ble_mfr_beacon(
     out.extend_from_slice(&ephem4);
     out.extend_from_slice(&https_port.to_be_bytes());
 
-    match mode {
+    match effective_mode {
         VisibilityMode::Everyone => {
             let trimmed = nickname.trim();
             let slice = truncate_utf8_bytes(trimmed, BLE_MFR_MAX_PAYLOAD_LEN);
@@ -507,6 +547,7 @@ pub fn decode_ble_mfr_beacon(
     };
     let can_host_ap = (flags & 0x04) != 0;
     let can_join_ap = (flags & 0x08) != 0;
+    let has_pending_offer = (flags & 0x10) != 0;
     let ephem4_hex = hex::encode(&mfr_bytes[4..8]);
     if local_ephemeral_id.starts_with(&ephem4_hex) {
         return None;
@@ -531,6 +572,7 @@ pub fn decode_ble_mfr_beacon(
                 trusted_fingerprint: None,
                 can_host_ap,
                 can_join_ap,
+                has_pending_offer,
                 https_port,
                 last_seen_unix: now_unix,
             })
@@ -555,6 +597,7 @@ pub fn decode_ble_mfr_beacon(
                 trusted_fingerprint: Some(matched.peer_fingerprint.clone()),
                 can_host_ap,
                 can_join_ap,
+                has_pending_offer,
                 https_port,
                 last_seen_unix: now_unix,
             })

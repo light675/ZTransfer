@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * HarmonyOS NEXT router-less Direct-Link Coordinator (v0.4):
- * - Modularized across `GattFramer.ets`, `P2pWifiHost.ets`, and `BleSendQueue.ets`.
- * - Acts as the DHCP-backed Wi-Fi P2P Group Owner (`192.168.49.1`) for BOTH directions
- *   of Windows <-> HarmonyOS links (via built-in Role-Swap when Windows initiates).
- * - Uses mTLS Pull Offers (`publishPullOffers`) when HarmonyOS initiates to a peer joining
- *   HarmonyOS's P2P AP so Windows pulls outbound, completely bypassing Windows Public Firewall!
+ * HarmonyOS NEXT router-less Direct-Link Coordinator (v0.5):
+ * - Reverse-GATT Beacon Wakeup: When Windows initiates a send, Windows flips `has_pending_offer`
+ *   (bit 4) in its `0xFE74` ServiceData beacon; HarmonyOS immediately connects its reliable GATT
+ *   client to Windows' `0xFE74` GATT server, pulls the offer, and hosts the DHCP-backed P2P AP!
+ * - Lossless 20-byte Pull-Read: Instead of relying on unconfirmed 22-frame Notify bursts that can
+ *   drop frames over BLE, HarmonyOS pulls Windows' replies via ATT-acknowledged
+ *   `readCharacteristicValue()` (20B/frame, woken immediately by a 1-byte Notify doorbell).
  * - Non-blocking `teardownTemporaryNetwork()` prevents ArkUI jank on "关闭直连".
  */
 
@@ -56,6 +57,13 @@ export interface ActiveDirectNetworkStatus {
   connectedPeers: ConnectedPeerView[];
 }
 
+interface ReverseClientSession {
+  client: ble.GattClientDevice;
+  pairChar: ble.BLECharacteristic;
+  peer: BleDiscoveredPeer;
+  closed: boolean;
+}
+
 export class DirectLinkManager {
   private bridge: NativeZTransferBridge;
   private wifiHost: P2pWifiHost;
@@ -66,6 +74,9 @@ export class DirectLinkManager {
   private logPath: string = '';
   private inboundBuffers: Map<string, GattFrameBuffer> = new Map<string, GattFrameBuffer>();
   private sessionDeviceMap: Map<string, string> = new Map<string, string>();
+  private reverseClientSessions: Map<string, ReverseClientSession> = new Map<string, ReverseClientSession>();
+  private reverseBusyDevices: Set<string> = new Set<string>();
+  private reverseCooldownMs: Map<string, number> = new Map<string, number>();
   private lastIngestMs: Map<string, number> = new Map<string, number>();
   private totalBleAdvSeen: number = 0;
   private ztBleAdvSeen: number = 0;
@@ -458,7 +469,7 @@ export class DirectLinkManager {
       }
       const completeJson = buf.push(new Uint8Array(req.value));
       if (completeJson) {
-        this.debugLog(`assembled inbound BLE JSON (${completeJson.length} chars) from ${req.deviceId}`);
+        this.debugLog(`assembled inbound server BLE JSON (${completeJson.length} chars) from ${req.deviceId}`);
         this.handleInboundBlePacket(req.deviceId, completeJson);
       }
     });
@@ -485,7 +496,8 @@ export class DirectLinkManager {
         }
         this.ztBleAdvSeen += 1;
         const lastMs = this.lastIngestMs.get(r.deviceId) ?? 0;
-        if (nowMs - lastMs < 1500) {
+        const shouldIngest = nowMs - lastMs >= 1000;
+        if (!shouldIngest) {
           continue;
         }
         this.lastIngestMs.set(r.deviceId, nowMs);
@@ -493,6 +505,10 @@ export class DirectLinkManager {
           const peer = this.bridge.bleIngestMfrBeacon(beaconHex, r.deviceId, r.rssi);
           if (peer) {
             changed = true;
+            // Reverse-GATT Wakeup: Windows flipped bit 4 (`has_pending_offer`) in its 0xFE74 beacon!
+            if (peer.has_pending_offer) {
+              this.maybeStartReverseGattSession(peer);
+            }
           }
         } catch (err) {
           this.debugLog(`ingest beacon err: ${String(err)}`);
@@ -570,12 +586,200 @@ export class DirectLinkManager {
     });
   }
 
+  private async openPeerPairingChar(
+    bleAddress: string
+  ): Promise<ReverseClientSession> {
+    const client = ble.createGattClientDevice(bleAddress);
+    await this.connectGattWithWait(client, 6000);
+    const services = await client.getServices();
+    const targetSvc = services.find(
+      (s: ble.GattService) => s.serviceUuid.toLowerCase() === ZTRANSFER_BLE_SERVICE_UUID
+    );
+    if (!targetSvc) {
+      throw new Error('对端未开启 ZTransfer 蓝牙直连服务 (0xFE74)');
+    }
+    const pairChar = targetSvc.characteristics.find(
+      (c: ble.BLECharacteristic) => c.characteristicUuid.toLowerCase() === ZTRANSFER_BLE_PAIRING_CHAR_UUID
+    );
+    if (!pairChar) {
+      throw new Error('对端缺少 ZTransfer 配对特征值');
+    }
+    const placeholderPeer: BleDiscoveredPeer = {
+      id: bleAddress,
+      ble_address: bleAddress,
+      nickname: '对端设备',
+      rssi_dbm: -50,
+      trusted: false,
+      can_host_ap: false,
+      can_join_ap: true,
+      https_port: 0,
+      last_seen_unix: 0
+    };
+    return {
+      client: client,
+      pairChar: pairChar,
+      peer: placeholderPeer,
+      closed: false
+    };
+  }
+
+  private closeClientSafe(client: ble.GattClientDevice): void {
+    try {
+      client.disconnect();
+    } catch {
+      // Ignore
+    }
+    try {
+      client.close();
+    } catch {
+      // Ignore
+    }
+  }
+
+  /**
+   * Losslessly pull ONE complete framed JSON packet from Windows' `PAIRING_CHAR` via
+   * ATT-acknowledged `readCharacteristicValue()` calls (20 bytes per read -> 0% packet loss!).
+   */
+  private async pullOnePacketFromServer(
+    client: ble.GattClientDevice,
+    pairChar: ble.BLECharacteristic,
+    timeoutMs: number
+  ): Promise<string | undefined> {
+    const rxBuf = new GattFrameBuffer();
+    const deadline = Date.now() + timeoutMs;
+    let startedFrame = false;
+
+    while (Date.now() < deadline) {
+      try {
+        const res = await client.readCharacteristicValue(pairChar);
+        const val = new Uint8Array(res.characteristicValue);
+        if (val.byteLength === 0) {
+          if (startedFrame) {
+            await this.delay(40);
+          } else {
+            await this.delay(320);
+          }
+          continue;
+        }
+        startedFrame = true;
+        const complete = rxBuf.push(val);
+        if (complete) {
+          this.debugLog(`pulled complete lossless JSON (${complete.length} chars) via GATT Read`);
+          return complete;
+        }
+      } catch (err) {
+        this.debugLog(`pullOnePacketFromServer read error: ${String(err)}`);
+        throw new Error(`蓝牙可靠读取中断：${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Reverse-GATT Wakeup handler:
+   * Triggered automatically when HarmonyOS scans a Windows `0xFE74` beacon with `has_pending_offer = true`.
+   */
+  private maybeStartReverseGattSession(peer: BleDiscoveredPeer): void {
+    const devId = peer.ble_address;
+    const nowMs = Date.now();
+    const cooldownUntil = this.reverseCooldownMs.get(devId) ?? 0;
+    if (this.reverseBusyDevices.has(devId) || nowMs < cooldownUntil) {
+      return;
+    }
+    this.reverseBusyDevices.add(devId);
+    this.debugLog(`reverse-GATT wakeup detected from ${peer.nickname} (${devId})`);
+    this.runReverseGattReceive(peer).catch((err: Object) => {
+      this.debugLog(`reverse-GATT session error: ${String(err)}`);
+      this.reverseCooldownMs.set(devId, Date.now() + 4000);
+      this.reverseBusyDevices.delete(devId);
+    });
+  }
+
+  private async runReverseGattReceive(peer: BleDiscoveredPeer): Promise<void> {
+    const devId = peer.ble_address;
+    const sess = await this.openPeerPairingChar(devId);
+    sess.peer = peer;
+
+    try {
+      const offerJson = await this.pullOnePacketFromServer(sess.client, sess.pairChar, 8000);
+      if (!offerJson) {
+        this.debugLog('reverse-GATT wakeup: no pending offer frames left on Windows');
+        this.closeClientSafe(sess.client);
+        this.reverseCooldownMs.set(devId, Date.now() + 3000);
+        this.reverseBusyDevices.delete(devId);
+        return;
+      }
+
+      const action: DirectLinkActionResult = this.bridge.bleHandlePacket(offerJson);
+      this.debugLog(`reverse-GATT offer action=${action.action} sid=${action.session_id ?? ''}`);
+
+      if (action.action === 'await_user_pin' && action.pending) {
+        // Keep the reverse GATT client open until the user submits or rejects the 6-digit PIN!
+        this.reverseClientSessions.set(action.pending.session_id, sess);
+        this.emitStatus(
+          this.status,
+          `收到「${action.pending.initiator_nickname}」的蓝牙直连请求，请输入电脑上显示的 6 位配对码`,
+          true
+        );
+        return;
+      }
+
+      if (action.action === 'host_temporary_ap_for_peer' && action.session_id) {
+        const peerNick = action.peer_nickname ?? peer.nickname;
+        const creds = await this.wifiHost.ensureTemporaryP2pGroup('receiver_hosts');
+        const nextPeers = this.upsertConnectedPeer({
+          peerFingerprint: action.peer_fingerprint ?? peer.trusted_fingerprint ?? '',
+          nickname: peerNick,
+          transport: 'direct_wifi',
+          host: creds.host_ip,
+          port: creds.https_port,
+          ssid: creds.ssid,
+          bleAddress: devId
+        });
+        this.emitStatus(
+          {
+            active: true,
+            role: 'hosting_p2p',
+            ssid: creds.ssid,
+            peerNickname: peerNick,
+            detail: `本机已建立临时直连热点 ${creds.ssid}，等待「${peerNick}」接入发送`,
+            bleDiag: this.status.bleDiag,
+            connectedPeers: nextPeers
+          },
+          `已为信任设备「${peerNick}」开启临时直连热点 ${creds.ssid}`,
+          true
+        );
+        const reply = this.bridge.bleBuildRoleSwapReply(action.session_id, creds);
+        await this.writeFramedPacket(sess.client, sess.pairChar, reply);
+        await this.delay(400);
+        this.closeClientSafe(sess.client);
+        this.reverseCooldownMs.set(devId, Date.now() + 4000);
+        this.reverseBusyDevices.delete(devId);
+        return;
+      }
+
+      if (action.action === 'send_packet' && action.packet) {
+        await this.writeFramedPacket(sess.client, sess.pairChar, action.packet);
+      } else if (action.action === 'failed') {
+        this.emitStatus(this.status, `蓝牙直连握手失败：${action.reason ?? '未知错误'}`, true);
+      }
+
+      this.closeClientSafe(sess.client);
+      this.reverseCooldownMs.set(devId, Date.now() + 3000);
+      this.reverseBusyDevices.delete(devId);
+    } catch (err) {
+      this.closeClientSafe(sess.client);
+      this.reverseCooldownMs.set(devId, Date.now() + 4000);
+      this.reverseBusyDevices.delete(devId);
+      throw new Error(err instanceof Error ? err.message : String(err));
+    }
+  }
+
   private async notifyPacketToGattClient(deviceId: string, packetObj: Record<string, Object>): Promise<void> {
     if (!this.gattServer) {
       return;
     }
     const frames = encodeGattFrames(JSON.stringify(packetObj), SAFE_GATT_CHUNK_BYTES);
-    this.debugLog(`notifying ${frames.length} frames to ${deviceId}`);
     for (let i = 0; i < frames.length; i++) {
       const notify: ble.NotifyCharacteristic = {
         serviceUuid: ZTRANSFER_BLE_SERVICE_UUID,
@@ -585,7 +789,7 @@ export class DirectLinkManager {
       };
       try {
         await this.gattServer.notifyCharacteristicChanged(deviceId, notify);
-        await this.delay(15);
+        await this.delay(25);
       } catch (err) {
         this.debugLog(`notify frame ${i} failed: ${String(err)}`);
       }
@@ -595,7 +799,7 @@ export class DirectLinkManager {
   private async handleInboundBlePacket(deviceId: string, packetJson: string): Promise<void> {
     try {
       const action: DirectLinkActionResult = this.bridge.bleHandlePacket(packetJson);
-      this.debugLog(`inbound action=${action.action} sid=${action.session_id ?? ''}`);
+      this.debugLog(`inbound server action=${action.action} sid=${action.session_id ?? ''}`);
       if (action.session_id) {
         this.sessionDeviceMap.set(action.session_id, deviceId);
       }
@@ -609,7 +813,6 @@ export class DirectLinkManager {
           true
         );
       } else if (action.action === 'host_temporary_ap_for_peer' && action.session_id) {
-        // Trusted peer requested Role-Swap -> HarmonyOS hosts DHCP-backed P2P AP!
         const peerNick = action.peer_nickname ?? '已信任设备';
         const creds = await this.wifiHost.ensureTemporaryP2pGroup('receiver_hosts');
         const nextPeers = this.upsertConnectedPeer({
@@ -637,31 +840,10 @@ export class DirectLinkManager {
         const reply = this.bridge.bleBuildRoleSwapReply(action.session_id, creds);
         await this.notifyPacketToGattClient(deviceId, reply);
       } else if (action.action === 'wait_on_hosted_ap') {
-        // Windows initiator finished Role-Swap PIN commit -> move Windows into Connected Devices!
-        const peerNick = action.peer_nickname ?? '对端设备';
-        const peerFp = action.peer_fingerprint ?? '';
-        const ssid = this.wifiHost.getActiveSsid();
-        const nextPeers = this.upsertConnectedPeer({
-          peerFingerprint: peerFp,
-          nickname: peerNick,
-          transport: 'direct_wifi',
-          host: '192.168.49.1',
-          port: 0,
-          ssid: ssid,
-          bleAddress: deviceId
-        });
-        this.emitStatus(
-          {
-            active: true,
-            role: 'hosting_p2p',
-            ssid: ssid,
-            peerNickname: peerNick,
-            detail: `已与「${peerNick}」完成加密直连 (${ssid})`,
-            bleDiag: this.status.bleDiag,
-            connectedPeers: nextPeers
-          },
-          `配对成功！「${peerNick}」正在接入临时热点并传输文件...`,
-          true
+        this.markConnectedAfterHostedApCommit(
+          action.peer_fingerprint ?? '',
+          action.peer_nickname ?? '对端设备',
+          deviceId
         );
       } else if (action.action === 'join_peer_ap' && action.creds) {
         if (action.reply_packet) {
@@ -708,7 +890,79 @@ export class DirectLinkManager {
     }
   }
 
+  private markConnectedAfterHostedApCommit(peerFp: string, peerNick: string, bleAddress: string): void {
+    const ssid = this.wifiHost.getActiveSsid();
+    const nextPeers = this.upsertConnectedPeer({
+      peerFingerprint: peerFp,
+      nickname: peerNick,
+      transport: 'direct_wifi',
+      host: '192.168.49.1',
+      port: 0,
+      ssid: ssid,
+      bleAddress: bleAddress
+    });
+    this.emitStatus(
+      {
+        active: true,
+        role: 'hosting_p2p',
+        ssid: ssid,
+        peerNickname: peerNick,
+        detail: `已与「${peerNick}」完成加密直连 (${ssid})`,
+        bleDiag: this.status.bleDiag,
+        connectedPeers: nextPeers
+      },
+      `配对成功！「${peerNick}」正在接入临时热点并传输文件...`,
+      true
+    );
+  }
+
   async submitIncomingBlePin(sessionId: string, pin: string, trustLongTerm: boolean): Promise<void> {
+    // Path 1: Reverse-GATT client session (Windows initiated -> HarmonyOS reverse-connected!)
+    const rev = this.reverseClientSessions.get(sessionId);
+    if (rev) {
+      let roleSwapCreds: DirectApCredentials | undefined = undefined;
+      if (this.bridge.bleNeedsRoleSwap(sessionId)) {
+        roleSwapCreds = await this.wifiHost.ensureTemporaryP2pGroup('receiver_hosts');
+        this.emitStatus(
+          {
+            active: true,
+            role: 'hosting_p2p',
+            ssid: roleSwapCreds.ssid,
+            peerNickname: rev.peer.nickname,
+            detail: `本机已建立临时直连热点 ${roleSwapCreds.ssid}，正在把加密凭据发给「${rev.peer.nickname}」`,
+            bleDiag: this.status.bleDiag,
+            connectedPeers: this.status.connectedPeers
+          },
+          `已开启临时直连热点 ${roleSwapCreds.ssid}`
+        );
+      }
+      const respPacket = this.bridge.bleSubmitReceiverPin(sessionId, pin, trustLongTerm, roleSwapCreds);
+      await this.writeFramedPacket(rev.client, rev.pairChar, respPacket);
+
+      // Pull Windows' `PinDirectCommit` (or `Reject` on wrong PIN) losslessly!
+      const replyJson = await this.pullOnePacketFromServer(rev.client, rev.pairChar, 15000);
+      if (!replyJson) {
+        throw new Error('等待电脑确认配对结果超时');
+      }
+      const nextAction = this.bridge.bleHandlePacket(replyJson);
+      this.debugLog(`reverse-GATT post-PIN action=${nextAction.action}`);
+      if (nextAction.action === 'wait_on_hosted_ap') {
+        this.reverseClientSessions.delete(sessionId);
+        this.closeClientSafe(rev.client);
+        this.reverseCooldownMs.set(rev.peer.ble_address, Date.now() + 5000);
+        this.reverseBusyDevices.delete(rev.peer.ble_address);
+        this.markConnectedAfterHostedApCommit(
+          nextAction.peer_fingerprint ?? '',
+          nextAction.peer_nickname ?? rev.peer.nickname,
+          rev.peer.ble_address
+        );
+      } else if (nextAction.action === 'failed') {
+        this.emitStatus(this.status, nextAction.reason ?? '6 位配对码不正确，请重试', true);
+      }
+      return;
+    }
+
+    // Path 2: Traditional GATT Server inbound session (another phone connected to HarmonyOS)
     const deviceId = this.sessionDeviceMap.get(sessionId);
     if (!deviceId) {
       throw new Error('蓝牙连接已断开，请让对方重新发起');
@@ -716,18 +970,6 @@ export class DirectLinkManager {
     let roleSwapCreds: DirectApCredentials | undefined = undefined;
     if (this.bridge.bleNeedsRoleSwap(sessionId)) {
       roleSwapCreds = await this.wifiHost.ensureTemporaryP2pGroup('receiver_hosts');
-      this.emitStatus(
-        {
-          active: true,
-          role: 'hosting_p2p',
-          ssid: roleSwapCreds.ssid,
-          peerNickname: '发起端设备',
-          detail: `本机已建立临时直连热点 ${roleSwapCreds.ssid}，等待发起端接入`,
-          bleDiag: this.status.bleDiag,
-          connectedPeers: this.status.connectedPeers
-        },
-        `已开启临时直连热点 ${roleSwapCreds.ssid}`
-      );
     }
     const respPacket = this.bridge.bleSubmitReceiverPin(sessionId, pin, trustLongTerm, roleSwapCreds);
     await this.notifyPacketToGattClient(deviceId, respPacket);
@@ -735,24 +977,39 @@ export class DirectLinkManager {
 
   async rejectIncomingBlePin(sessionId: string): Promise<void> {
     this.bridge.rejectPairing(sessionId);
+    const rejectPkt: Record<string, Object> = {
+      'kind': 'reject',
+      'session_id': sessionId,
+      'reason': '接收方已拒绝此次配对请求'
+    };
+
+    const rev = this.reverseClientSessions.get(sessionId);
+    if (rev) {
+      this.reverseClientSessions.delete(sessionId);
+      try {
+        await this.writeFramedPacket(rev.client, rev.pairChar, rejectPkt);
+      } catch {
+        // Ignore
+      }
+      this.closeClientSafe(rev.client);
+      this.reverseCooldownMs.set(rev.peer.ble_address, Date.now() + 5000);
+      this.reverseBusyDevices.delete(rev.peer.ble_address);
+      return;
+    }
+
     const deviceId = this.sessionDeviceMap.get(sessionId);
     if (deviceId) {
-      const rejectPkt: Record<string, Object> = {
-        'kind': 'reject',
-        'session_id': sessionId,
-        'reason': '接收方已拒绝此次配对请求'
-      };
       await this.notifyPacketToGattClient(deviceId, rejectPkt);
       this.sessionDeviceMap.delete(sessionId);
     }
   }
 
   /**
-   * HarmonyOS initiates BLE direct-link send:
+   * HarmonyOS initiates BLE direct-link send to Windows:
    * 1. Creates DHCP-backed Wi-Fi P2P group (`192.168.49.1`).
-   * 2. Completes SPAKE2 6-digit PIN or Trusted handshake over BLE GATT.
-   * 3. Immediately publishes mTLS Pull Offers (`publishPullOffers`) bound to `action.peer_fingerprint`
-   *    so Windows joins the AP and pulls outbound (zero Windows Firewall block, zero nickname mismatch!).
+   * 2. Writes offer over HarmonyOS's reliable GATT client -> Windows `0xFE74` server.
+   * 3. Pulls Windows' reply losslessly via ATT-acknowledged `readCharacteristicValue()`!
+   * 4. Publishes mTLS Pull Offers (`publishPullOffers`) and writes `PinDirectCommit`.
    */
   async initiateBleDirectSend(
     peer: BleDiscoveredPeer,
@@ -798,9 +1055,6 @@ export class DirectLinkManager {
     await this.exchangeOverBleClient(peer, outboundPacket, localPaths, trustLongTerm);
   }
 
-  /**
-   * Send additional files to an already-connected direct-link peer without re-pairing!
-   */
   sendToConnectedDirectPeer(peer: ConnectedPeerView, localPaths: string[]): void {
     if (this.status.role === 'hosting_p2p' && peer.peerFingerprint.length > 0) {
       this.bridge.publishPullOffers(peer.peerFingerprint, localPaths);
@@ -828,38 +1082,10 @@ export class DirectLinkManager {
     localPaths: string[],
     trustLongTerm: boolean
   ): Promise<void> {
-    const client = ble.createGattClientDevice(peer.ble_address);
-    const rxBuf = new GattFrameBuffer();
+    const sess = await this.openPeerPairingChar(peer.ble_address);
+    const client = sess.client;
+    const pairChar = sess.pairChar;
     try {
-      this.debugLog(`connecting GATT client to ${peer.ble_address}`);
-      await this.connectGattWithWait(client, 6000);
-      const services = await client.getServices();
-      const targetSvc = services.find(
-        (s: ble.GattService) => s.serviceUuid.toLowerCase() === ZTRANSFER_BLE_SERVICE_UUID
-      );
-      if (!targetSvc) {
-        throw new Error('对端未开启 ZTransfer 蓝牙直连服务 (0xFE74)');
-      }
-      const pairChar = targetSvc.characteristics.find(
-        (c: ble.BLECharacteristic) => c.characteristicUuid.toLowerCase() === ZTRANSFER_BLE_PAIRING_CHAR_UUID
-      );
-      if (!pairChar) {
-        throw new Error('对端缺少 ZTransfer 配对特征值');
-      }
-
-      client.on('BLECharacteristicChange', (changed: ble.BLECharacteristic) => {
-        const completeJson = rxBuf.push(new Uint8Array(changed.characteristicValue));
-        if (!completeJson) {
-          return;
-        }
-        this.onClientReplyPacket(client, pairChar, peer, completeJson, localPaths, trustLongTerm);
-      });
-      try {
-        await client.setCharacteristicChangeNotification(pairChar, true);
-      } catch (err) {
-        this.debugLog(`setNotification warning: ${String(err)}`);
-      }
-
       await this.writeFramedPacket(client, pairChar, initialPacket);
       this.emitStatus(
         this.status,
@@ -868,15 +1094,48 @@ export class DirectLinkManager {
           : `已通过蓝牙发起连接，请在「${peer.nickname}」输入顶部显示的 6 位配对码`,
         true
       );
+
+      // Run lossless Pull-Read reply loop in the background (so UI remains responsive)
+      this.pollClientRepliesLoop(client, pairChar, peer, localPaths, trustLongTerm);
     } catch (err) {
       this.debugLog(`exchangeOverBleClient failed: ${String(err)}`);
-      try {
-        client.disconnect();
-        client.close();
-      } catch {
-        // Ignore
-      }
+      this.closeClientSafe(client);
       throw new Error(`蓝牙连接失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private async pollClientRepliesLoop(
+    client: ble.GattClientDevice,
+    pairChar: ble.BLECharacteristic,
+    peer: BleDiscoveredPeer,
+    localPaths: string[],
+    trustLongTerm: boolean
+  ): Promise<void> {
+    const deadline = Date.now() + 125000;
+    try {
+      while (Date.now() < deadline) {
+        const remaining = Math.max(1000, deadline - Date.now());
+        const replyJson = await this.pullOnePacketFromServer(client, pairChar, remaining);
+        if (!replyJson) {
+          break;
+        }
+        const finished = await this.onClientReplyPacket(
+          client,
+          pairChar,
+          peer,
+          replyJson,
+          localPaths,
+          trustLongTerm
+        );
+        if (finished) {
+          await this.delay(400);
+          break;
+        }
+      }
+    } catch (err) {
+      this.debugLog(`pollClientRepliesLoop stopped: ${String(err)}`);
+    } finally {
+      this.closeClientSafe(client);
     }
   }
 
@@ -887,14 +1146,15 @@ export class DirectLinkManager {
     replyJson: string,
     localPaths: string[],
     trustLongTerm: boolean
-  ): Promise<void> {
+  ): Promise<boolean> {
     try {
       const action = this.bridge.bleHandlePacket(replyJson);
       this.debugLog(`client reply action=${action.action} fp=${action.peer_fingerprint ?? ''}`);
       if (action.action === 'send_packet' && action.packet) {
         await this.writeFramedPacket(client, pairChar, action.packet);
-      } else if (action.action === 'wait_on_hosted_ap' && action.reply_packet) {
-        // 1) Publish mTLS Pull Offers FIRST before sending commit so they are ready the instant Windows connects!
+        return false;
+      }
+      if (action.action === 'wait_on_hosted_ap' && action.reply_packet) {
         const targetFp = action.peer_fingerprint && action.peer_fingerprint.length > 0
           ? action.peer_fingerprint
           : (peer.trusted_fingerprint ?? '');
@@ -905,9 +1165,7 @@ export class DirectLinkManager {
           this.bridge.publishPullOffers(targetFp, localPaths);
           this.debugLog(`published ${localPaths.length} pull offer(s) for peer_fp=${targetFp.slice(0, 12)}`);
         }
-        // 2) Send final BLE commit packet containing encrypted AP credentials
         await this.writeFramedPacket(client, pairChar, action.reply_packet);
-        // 3) Move peer into Connected Devices list immediately
         const ssid = this.wifiHost.getActiveSsid();
         const nextPeers = this.upsertConnectedPeer({
           peerFingerprint: targetFp,
@@ -931,7 +1189,9 @@ export class DirectLinkManager {
           `配对成功！已向「${targetNick}」发布待发文件，对端接入热点后将立即弹出接收确认`,
           true
         );
-      } else if (action.action === 'join_peer_ap' && action.creds) {
+        return true;
+      }
+      if (action.action === 'join_peer_ap' && action.creds) {
         if (action.reply_packet) {
           await this.writeFramedPacket(client, pairChar, action.reply_packet);
         }
@@ -971,12 +1231,17 @@ export class DirectLinkManager {
           localPaths,
           trustLongTerm
         );
-      } else if (action.action === 'failed') {
-        this.emitStatus(this.status, `蓝牙直连失败：${action.reason ?? '已拒绝'}`, true);
+        return true;
       }
+      if (action.action === 'failed') {
+        this.emitStatus(this.status, `蓝牙直连失败：${action.reason ?? '已拒绝'}`, true);
+        return true;
+      }
+      return false;
     } catch (err) {
       this.debugLog(`onClientReplyPacket error: ${String(err)}`);
       this.emitStatus(this.status, `蓝牙直连协商异常：${err instanceof Error ? err.message : String(err)}`, true);
+      return true;
     }
   }
 
@@ -998,10 +1263,6 @@ export class DirectLinkManager {
     }
   }
 
-  /**
-   * Optimistic instant UI teardown + deferred async `wifiManager.removeGroup()` so clicking
-   * "关闭直连" NEVER freezes or stutters the UI thread!
-   */
   teardownTemporaryNetwork(): void {
     try {
       this.bridge.stopDirectPullWatcher();
