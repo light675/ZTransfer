@@ -223,8 +223,12 @@ impl InitiatorPakeSession {
         hex::encode(&self.msg_a)
     }
 
-    /// Finish initiator-side PAKE using Responder's response AND the actual TLS server cert
-    /// fingerprint observed on the socket (prevents MITM certificate swap).
+    /// Finish initiator-side PAKE using Responder's response.
+    /// - Over LAN HTTPS/mTLS: pass the actual TLS server certificate fingerprint observed on
+    ///   the socket as `observed_tls_responder_fp` to reject MITM certificate substitution.
+    /// - Over BLE GATT (before TLS connects): both fingerprints are authenticated via SPAKE2
+    ///   confirmation MACs (`confirm_a`/`confirm_b`) and later pinned on the mTLS socket.
+    ///
     /// Returns `(session_secret, confirm_a_hex)`.
     pub fn finish(
         self,

@@ -3,20 +3,17 @@
 
 //! Windows WinRT BLE GATT Server (`0xFE74` + ServiceData) & BLE Watcher (`0x5A54` & `0xFE74`).
 //!
-//! Architecture (v0.5 — Reverse-GATT Beacon Wakeup + Lossless 20B Pull-Read):
-//! - Why Reverse-GATT? On Windows 11 + Huawei HarmonyOS, Windows resolves the phone's BLE
-//!   beacon to its Public Identity MAC (`addr_type=0`) and `BluetoothLEDevice::FromBluetoothAddress`
-//!   consistently returns `GattCommunicationStatus::Unreachable (1)`, whereas HarmonyOS's GATT
-//!   client -> Windows `GattServiceProvider` connects in <1s with 100% reliability!
-//! - Therefore, when Windows initiates a BLE send:
-//!   1. Windows places its Role-Swap offer into `outbound_gatt_frames` and sets the 1-bit
-//!      `FLAG_PENDING_OFFER (0x10)` inside Windows' `0xFE74` ServiceData BLE beacon.
-//!   2. HarmonyOS spots the wakeup bit in <0.5s and reverse-connects its rock-solid GATT client
-//!      to Windows' `0xFE74` server!
-//! - Why Lossless Pull-Read? Unconfirmed 22-frame BLE Notify bursts occasionally drop 1 frame
-//!   over the air. Instead, `PAIRING_CHAR` supports `Read`: Windows queues 20-byte framed chunks
-//!   in `outbound_gatt_frames` and rings a 1-byte Notify doorbell; HarmonyOS pulls every chunk
-//!   via ATT-acknowledged `readCharacteristicValue()` with ZERO packet loss!
+//! Architecture (v0.5 — Reverse-GATT Beacon Wakeup + 20B GATT Pull-Read):
+//! - Why Reverse-GATT? On observed Windows 11 + Huawei HarmonyOS hardware, Windows resolves
+//!   the phone's BLE beacon to its Public Identity MAC (`addr_type=0`) and WinRT
+//!   `FromBluetoothAddress` repeatedly returned `GattCommunicationStatus::Unreachable (1)`,
+//!   whereas HarmonyOS GATT Client -> Windows `GattServiceProvider` connected consistently.
+//! - When Windows initiates a BLE send, it queues a Role-Swap offer in `outbound_gatt_frames`
+//!   (bound strictly to its `session_id`) and sets `FLAG_PENDING_OFFER (0x10)` in Windows'
+//!   `0xFE74` ServiceData beacon so HarmonyOS reverse-connects and pulls the offer.
+//! - Pull-Read: `PAIRING_CHAR` exposes `Read` returning 20-byte framed chunks (ATT-level
+//!   read responses instead of unconfirmed 22-frame Notify bursts). On read/connection error,
+//!   the active handshake fails and requires restarting the session cleanly.
 
 use super::WindowsRadioController;
 #[cfg(windows)]
@@ -173,8 +170,8 @@ pub fn refresh_windows_ble_beacon(
 ) {
 }
 
-/// Enqueue a complete `DirectLinkPacket` into Windows' lossless 20-byte Pull-Read queue
-/// and ring a 1-byte BLE Notify doorbell so HarmonyOS pulls every chunk reliably.
+/// Enqueue a complete `DirectLinkPacket` into Windows' 20-byte Pull-Read queue
+/// and emit a 1-byte BLE Notify hint (HarmonyOS also polls `readCharacteristicValue`).
 #[cfg(windows)]
 fn enqueue_windows_gatt_packet(
     radio: &Arc<Mutex<WindowsRadioController>>,
@@ -182,7 +179,7 @@ fn enqueue_windows_gatt_packet(
 ) -> Result<(), String> {
     use windows::Storage::Streams::DataWriter;
     let json = serde_json::to_string(packet).map_err(|e| e.to_string())?;
-    let frames = encode_gatt_frames(&json, SAFE_GATT_CHUNK_BYTES);
+    let frames = encode_gatt_frames(&json, SAFE_GATT_CHUNK_BYTES)?;
     let frame_count = frames.len();
     let pair_char = {
         let mut r = radio.lock().unwrap();
@@ -286,20 +283,24 @@ pub fn execute_windows_ble_send_blocking(
     };
 
     // Always request Role-Swap (`hosted_creds = None`) so HarmonyOS creates its DHCP-backed AP.
-    let (initial_pkt, deferred_pin) = if let Some(fp) = trusted_fp.as_deref() {
+    let (session_id, initial_pkt, deferred_pin) = if let Some(fp) = trusted_fp.as_deref() {
         let pkt = engine
             .ble_create_trusted_offer(fp, None)
             .map_err(|e| e.to_string())?;
-        (pkt, None)
+        let sid = match &pkt {
+            DirectLinkPacket::TrustedDirectOffer { session_id, .. } => session_id.clone(),
+            _ => String::new(),
+        };
+        (sid, pkt, None)
     } else {
         let (sid, pin_disp, pkt) = engine
             .ble_prepare_pin_offer(summary, paths.len() as u64, 0, None, trust_long_term)
             .map_err(|e| e.to_string())?;
-        (pkt, Some((sid, pin_disp)))
+        (sid.clone(), pkt, Some((sid, pin_disp)))
     };
 
     let json = serde_json::to_string(&initial_pkt).map_err(|e| e.to_string())?;
-    let frames = encode_gatt_frames(&json, SAFE_GATT_CHUNK_BYTES);
+    let frames = encode_gatt_frames(&json, SAFE_GATT_CHUNK_BYTES)?;
     let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
 
     {
@@ -311,6 +312,8 @@ pub fn execute_windows_ble_send_blocking(
         }
         r.ble_wakeup_pending = true;
         r.pending_outbound_send = Some(PendingOutboundBleSend {
+            session_id,
+            expected_trusted_fp: trusted_fp,
             ble_address,
             target_nickname: target_nickname.clone(),
             paths,
@@ -621,21 +624,34 @@ fn handle_windows_inbound_ble_json(
             let _ = enqueue_windows_gatt_packet(&radio, &packet);
         }
         DirectLinkAction::JoinPeerAp {
+            session_id,
             peer_fingerprint,
             peer_nickname,
             creds,
             reply_packet,
-            ..
         } => {
             if let Some(reply) = reply_packet {
                 let _ = enqueue_windows_gatt_packet(&radio, &reply);
                 // Give HarmonyOS a moment to pull `PinDirectCommit` over BLE before switching Wi-Fi!
                 std::thread::sleep(Duration::from_millis(900));
             }
+            // P0-01 session isolation: ONLY consume `pending_outbound_send` when `session_id`
+            // (and expected trusted fingerprint, if any) strictly matches this handshake!
             let pending_send = {
                 let mut r = radio.lock().unwrap();
-                r.ble_wakeup_pending = false;
-                r.pending_outbound_send.take()
+                let matches_pending = r.pending_outbound_send.as_ref().is_some_and(|p| {
+                    p.session_id == session_id
+                        && p.expected_trusted_fp
+                            .as_deref()
+                            .map(|fp| fp == peer_fingerprint)
+                            .unwrap_or(true)
+                });
+                if matches_pending {
+                    r.ble_wakeup_pending = false;
+                    r.pending_outbound_send.take()
+                } else {
+                    None
+                }
             };
             refresh_windows_ble_beacon(&radio, &engine);
 
@@ -722,13 +738,25 @@ fn handle_windows_inbound_ble_json(
         DirectLinkAction::WaitOnHostedAp { reply_packet, .. } => {
             let _ = enqueue_windows_gatt_packet(&radio, &reply_packet);
         }
-        DirectLinkAction::Failed { reason, .. } => {
-            ble_debug_log(&format!("BLE handshake failed: {reason}"));
+        DirectLinkAction::Failed {
+            session_id, reason, ..
+        } => {
+            ble_debug_log(&format!(
+                "BLE handshake failed (sid={session_id}): {reason}"
+            ));
             let pending_send = {
                 let mut r = radio.lock().unwrap();
-                r.ble_wakeup_pending = false;
                 r.ui_status.ble_error = Some(reason.clone());
-                r.pending_outbound_send.take()
+                let matches_pending = r
+                    .pending_outbound_send
+                    .as_ref()
+                    .is_some_and(|p| p.session_id == session_id);
+                if matches_pending {
+                    r.ble_wakeup_pending = false;
+                    r.pending_outbound_send.take()
+                } else {
+                    None
+                }
             };
             refresh_windows_ble_beacon(&radio, &engine);
             if let Some(mut pend) = pending_send {

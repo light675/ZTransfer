@@ -1,51 +1,69 @@
 # ZTransfer 项目进度与交接记录 (`docs/STATUS.md`)
 
 **更新日期**: 2026-12-25  
-**当前阶段**: **v0.2 局域网即用版已完成并验证**（Linux 核心/v0.2/多进程恢复 23 项测试全绿 + 路线 B 鸿蒙 Rust N-API `arm64-v8a`/`x86_64` 双架构 `.so` 与无签名调试 HAP 干净编通）；Windows 本机编译与 M3–M4 物理双端无线互通待本地 Windows 与真机验收
+**当前阶段**: **v0.5 无局域网直连（Reverse-GATT + Pull-Read + 角色交换）与工程模块化加固已完成**（Linux 核心 / v0.2 / 直连 / 多进程恢复 **28/28 测试全绿** + 鸿蒙 `arm64-v8a`/`x86_64` Rust N-API `.so` 与无签名调试 HAP 干净编通）；Windows `.exe` 本机编译与 M4 物理双端无线全项验收在本地 Windows + 鸿蒙真机执行。
 
-## 1. 本轮（v0.2）目标
+---
 
-按产品评审结论落地极简「即下即用」局域网版本（路线 B 优先，原样保留空文件夹）：
-1. **彻底隐藏底层参数**：移除界面上的 IP、端口、64 位指纹、Session/Nonce 输入框，不留多余手动输码入口；打开即自动局域网发现并运行。
-2. **三档可见性**：`所有人可见` / `仅信任设备可见`（15 分钟轮换 12 字节匿名 HMAC 标签，陌生设备完全不可见）/ `不可见`（不广播，自己仍可主动发文件）。
-3. **6 位配对码（SPAKE2 + TLS 1.3 证书绑定）与长期信任**：发起端生成短期 6 位数字配对码（2 分钟有效、输错 5 次锁定作废），接收端弹窗输入 6 位码完成防中间人/防离线爆破的加密认证；支持勾选「长期信任该设备」（下次免输码）及单设备「免确认自动保存到默认目录」（仍保留重名自动重命名与磁盘容量检查）。
-4. **文件夹传输、空目录保留与三级自适应 Zstd 压缩**：
-   - 保留完整目录树与**空文件夹**；顶层同名文件夹与同名文件默认自动重命名 `名称 (1)`。
-   - Tier 1 后缀快速跳过已压缩文件；Tier 2 首块探针（Zstd level 1）仅在压缩比 ≤ 85% 且压缩速率 ≥ 2× 网速时启用，否则动态回退 Raw 保证绝不拖慢总耗时；Tier 3 连续小文件（`< 1 MiB`）流式打包（`ZTFB\x01`，≤ 8 MiB / 500 文件）自适应压缩发送。
-5. **路线 B：双端共享同一套 Rust 核心**：构建 `core/ztransfer-ohos-napi` 并交叉编译 `arm64-v8a`（真机）与 `x86_64`（Windows 本地模拟器）双架构 `libztransfer_napi.so`，直接打包进鸿蒙调试 HAP；Windows 端 Tauri v2 接入原生拖拽文件/文件夹与文件/文件夹选择器；鸿蒙端接入系统「分享」菜单（`ohos.want.action.sendData`）。
+## 1. 版本演进概览
+
+- **v0.1**：跨平台 Rust 核心（mTLS 1.3、64-bit 偏移分块、SQLite WAL 崩溃恢复、多进程故障注入测试）。
+- **v0.2**：极简即用局域网版（UDP 多网卡自动发现、三档可见性、6 位配对码 SPAKE2 + TLS 1.3 证书绑定、长期信任与单设备自动接收、文件夹/空目录保留与三级自适应 Zstd 压缩、路线 B 双端共享 Rust N-API）。
+- **v0.3–v0.4**：无局域网蓝牙直连（紧凑 `0xFE74`/`0x5A54` 信标、AES-256-GCM 临时热点凭证、鸿蒙方案 A 智能相册/文件管理存储路由、三设备列表「已连接 / 局域网 / 蓝牙发现」+ 互斥多选队列、Windows 默认保存路径持久化 + 单次「另存为...」、鸿蒙非阻塞关闭直连）。
+- **v0.5（当前）**：
+  - 基于真机日志定位并修复 Windows 11 无法作为 BLE 客户端连接华为手机（Public MAC 返回 `Unreachable (1)`）及 22 帧 Notify 丢包问题：改为 **Reverse-GATT 广播唤醒（bit 4）+ 20 字节 GATT Pull-Read + 鸿蒙统一建 DHCP 热点 + Windows 全程出站 Push/Pull**。
+  - 引入 **Codex + OpenCode** 双工具深度代码审查，修复多处 P0 数据完整性与会话隔离缺陷（见第 3 节），并清理约 1,100 行遗留 v1 ArkTS 死代码。
+
+---
 
 ## 2. 工具链与环境状态
 
-- **Linux 服务器**：`Linux aarch64`，`Ubuntu 22.04.5`，`glibc 2.35`，23 GiB RAM，170+ GiB 可用磁盘。
-- **已装工具链**：
+- **Linux 开发服务器**：`Linux aarch64`（Ubuntu 22.04.5，`glibc 2.35`）
   - `rustc 1.101.0` / `cargo 1.101.0` / `clippy` / `rustfmt` + 交叉编译目标 `aarch64-unknown-linux-ohos`、`x86_64-unknown-linux-ohos`
   - 用户级 `OpenJDK 21.0.13.1` ARM64（`$HOME/tools/jdk-21`）
-  - 华为官方 `Command Line Tools 26.0.1.450` ARM64（`$HOME/tools/command-line-tools`，含 `HarmonyOS SDK 26.0.1 Release / API 26`、`NDK llvm/clang-15`、`hvigorw 6.26.22`、`ohpm 26.0.1.220`、`node v24.14.1`）
-- **缺失环境**：无 Windows 编译主机、无本地真机调试签名环境及物理鸿蒙真机。
+  - 华为 `Command Line Tools 26.0.1.450` ARM64（`HarmonyOS SDK 26.0.1 / API 26`、`NDK llvm/clang-15`、`hvigorw 6.26.22`、`ohpm 26.0.1.220`、`node v24.14.1`）
+- **本地实测硬件（用户侧）**：华为 nova 14 Pro（HarmonyOS NEXT）+ 华硕天选 6 Pro（Windows 11，DevEco Studio SDK 位于 `E:\HuaWei\SDK`）。
+- **服务器限制**：无 Windows 本机编译环境、无本地真机调试签名环境及物理蓝牙/Wi-Fi 无线链路。
 
-## 3. 本轮主要改动
+---
 
-- `core/ztransfer-core/src/`：新增 `pake.rs`、`discovery.rs`、`compression.rs`、`engine.rs`；升级 `crypto.rs`（动态 mTLS + 配对证书观察绑定）、`store.rs`（信任/自动接收/批次与小文件包持久化）、`path_safety.rs`（顶层目录重命名 + 空目录安全创建）、`protocol.rs`、`server.rs`、`client.rs`；新增 `tests/v2_features.rs`（5 项综合测试）。
-- `core/ztransfer-ohos-napi/`：新增 OpenHarmony N-API 动态库（直连官方 `libace_napi.z.so` C ABI，零额外宏依赖），复用 `ZTransferEngine`。
-- `apps/windows/`：重构为极简拖拽/选文件/选文件夹桌面 UI（接入 `tauri-plugin-dialog` 与 `tauri://drag-drop`），直接调用 `ZTransferEngine`。
-- `apps/harmony/`：重构为极简即用 ArkUI，通过 `NativeBridge.ets` 调用 `libztransfer_napi.so`，并在 `module.json5` / `EntryAbility.ets` 接入系统分享入口（`ohos.want.action.sendData`）。
-- `scripts/`：新增 `build-harmony-rust-napi.sh`（Linux 交叉编译双架构 `.so`）、`build-harmony-rust-napi.ps1`（Windows 使用 DevEco Studio NDK 编译双架构 `.so`）；升级 `build-harmony.sh` 联动编译双架构 `.so` 并打包调试 HAP。
-- `docs/`：更新 `protocol-v1.md`、`dependencies.md`（160 个外部 crate 全量核查，0 未知/0 纯 Copyleft）、`README.md`、`STATUS.md`。
+## 3. 本轮（v0.5 + 审查加固）主要改动
+
+- **核心层 (`core/ztransfer-core`)**：
+  - `store.rs`：新增 `app_settings` 表持久化默认接收目录/昵称/可见性；新增 `get_committed_chunk_sha` 与 `get_committed_bundle_sha` 支持写入前判重。
+  - `server.rs`：
+    - 支持 `AcceptPolicy::CallbackWithDir` 实现单次传输目录覆写（Windows「另存为...」）；
+    - **P0 修复**：`handle_put_chunk` 在写临时文件**之前**先校验已提交块摘要，防止冲突块损坏已提交数据；
+    - **P0 修复**：`handle_put_bundle` 在解包写盘**之前**先查重防重复副本，且 `write_small_file_atomic` 改为临时文件 `sync_data` + 原子重命名。
+  - `direct_link.rs`：22 字节紧凑信标新增 bit 4 (`has_pending_offer`) 支持 Reverse-GATT 唤醒。
+  - `engine.rs`：持有 `rt_handle: tokio::runtime::Handle` 彻底消除非 Tokio 线程调用 `spawn` 崩溃；新增 `publish_pull_offers` 与多候选地址 `start_direct_pull_watcher`。
+  - `tests/core_suite.rs` & `tests/direct_link_suite.rs`：强化冲突块数据完整性断言；新增持久化配置 + 出站 Pull + 另存为端到端测试及 Reverse-GATT 唤醒位编解码测试。
+- **Windows 端 (`apps/windows`)**：
+  - 将原 1417 行 `windows_radio.rs` 拆分为 `src/radio/{mod.rs, ble_gatt.rs, wifi_direct.rs, send_queue.rs}`，前端拆出 `ui/device-lists.js`；
+  - **P0 修复**：`PendingOutboundBleSend` 严格绑定 `session_id` 与期望指纹，禁止其他设备握手误领待发任务；GATT 帧编解码增加 `65,535` 字节上限校验；
+  - 接入 Reverse-GATT 广播唤醒、20 字节 Pull-Read 队列、三列表互斥多选、永久默认目录及「保存到默认目录 / 另存为... / 拒绝」。
+- **鸿蒙端 (`apps/harmony`)**：
+  - 模块化拆分出 `network/{GattFramer.ets, P2pWifiHost.ets, BleSendQueue.ets}`、`storage/FilePicker.ets`、`components/DeviceListsPanel.ets`；
+  - 删除 6 个已废弃的 v1 ArkTS 遗留文件（`MtlsClient.ets`、`WifiCoordinator.ets`、`BleDiscovery.ets`、`WireProtocol.ets`、`ResumeStore.ets`、`FileChunker.ets`，共清理约 1,100 行死代码）；
+  - **P0 修复**：`StorageRouter.ets` 复制相册媒体时处理短写并校验完整字节数后再删除原文件；`NativeBridge.ets` 缓存待发 URI 使用独立子目录防同名覆盖；`DirectLinkManager.ets` 补全 Reverse-GATT 超时/关闭清理防设备永久忙碌。
+
+---
 
 ## 4. 可复现验证命令与实际结果
 
-| 验证项 | 命令 | 状态 | 必要证据 |
+| 验证项 | 命令 | 状态 | 证据 |
 |---|---|---|---|
-| Linux 核心与多进程测试 | `./scripts/verify-linux.sh` | **通过** | `cargo fmt --check` 通过；`cargo clippy --offline --all-targets -- -D warnings` 0 警告；`core_suite` 9/9 + `v2_features` 5/5 + `multiprocess_recovery` 8/8 + `ztransfer-ohos-napi` 1/1 共 **23/23 全部通过**；无密钥/签名文件泄漏 |
-| 依赖与许可审计 | `cargo metadata --offline --format-version 1 --manifest-path core/Cargo.toml` | **通过** | 160 个外部 crate，0 个未知许可，0 个纯 Copyleft 许可（见 `docs/dependencies.md`） |
-| 鸿蒙构建（含 Rust N-API 双架构 `.so`） | `./scripts/build-harmony.sh` | **通过（未签名调试构建）** | `libztransfer_napi.so` 仅依赖 `libace_napi.z.so` 与 `libc.so`；`arm64-v8a`（6,187,688 B stripped）与 `x86_64`（6,813,264 B stripped）均成功打入 `apps/harmony/entry/build/default/outputs/default/entry-default-unsigned.hap`（SHA-256: `9683f341335e08611878fbd2ae135881b3f7e83f15dbd50b71ebbb4da7eb82b3`）；已移除 `targetSdkVersion` 并绑定 `signingConfig: "default"`（`signingConfigs` 保持 `[]`），兼容 DevEco Studio 自动签名与服务器无签名构建 |
-| Windows 构建 | `powershell -ExecutionPolicy Bypass -File scripts/verify-windows.ps1` | **未执行（受阻：无 Windows 主机）** | 待在本地 Windows 拉取后编译并验证拖拽与界面 |
-| 双端真机互通 | 见 `docs/real-device-test-plan.md` | **未执行（受阻：无真机与本地签名环境）** | 待本地 Windows + 鸿蒙模拟器/真机实测；跨网（情况 2）优化留待局域网真机体验验证后推进 |
+| Linux 核心、直连与多进程恢复测试 | `./scripts/verify-linux.sh` | **通过** | `cargo fmt --check` 通过；`cargo clippy --offline --all-targets -- -D warnings` 0 警告；`core_suite` 9/9 + `v2_features` 5/5 + `direct_link_suite` 5/5 + `multiprocess_recovery` 8/8 + `ztransfer-ohos-napi` 1/1 = **28/28 通过**；密钥检查通过 |
+| 鸿蒙 Rust N-API + 调试 HAP 构建 | `./scripts/build-harmony.sh` | **通过（未签名调试构建）** | `arm64-v8a` & `x86_64` `libztransfer_napi.so` 及 `entry-default-unsigned.hap` 编译 0 错误（已清理全部遗留 v1 文件）；`signingConfigs` 保持 `[]` |
+| Windows 前端 JS 语法检查 | `node --check apps/windows/ui/*.js` | **通过** | `device-lists.js` 与 `app.js` 语法检查无误 |
+| Windows `.exe` 本机编译 | `cargo build --release --manifest-path apps\windows\src-tauri\Cargo.toml` | **待本地 Windows 复验** | 服务器为 Linux aarch64，待用户在本地 Windows 拉取最新提交后编译运行 |
+| 真机无线双向验收（M4） | 见 [docs/real-device-test-plan.md](real-device-test-plan.md) | **进行中（待最新 v0.5 复测）** | 此前真机已验证 BLE 互相发现、鸿蒙 `createGroup` 与 Windows `wlanapi` 接入；待复测 Reverse-GATT + Pull-Read 双向文件收发与大文件中断恢复 |
 
-## 5. 下一步可执行任务
+---
 
-1. 在本地 Windows 拉取最新 `main` 分支：
-   - 运行 `powershell -ExecutionPolicy Bypass -File scripts\verify-windows.ps1` 编译并运行 Windows 客户端；
-   - 运行 `powershell -ExecutionPolicy Bypass -File scripts\build-harmony-rust-napi.ps1` 为 `apps\harmony\entry\libs` 生成 `arm64-v8a` 与 `x86_64` 原生 `.so`（或直接从服务器取回刚编好的 `.so`），再在 DevEco Studio 中打开 `apps\harmony` 运行到模拟器或调试签名装到鸿蒙真机。
-2. 先在同局域网实测：自动发现、三档可见性、6 位配对码、长期信任与单设备自动接收、Windows 拖拽文件夹（含空目录与可压缩/已压缩混合文件）及鸿蒙相册/文件管理「分享 → ZTransfer」。
-3. 局域网体验验收通过后，进入下一轮重点优化跨网（BLE + Wi-Fi Direct 预热并行与热点引导）并完成 1/10/50 GB 真机压测与断线/休眠恢复验收。
+## 5. 已知待继续深化项（来自 Codex/OpenCode 审查清单）
+
+1. **Pull 断线自动续传 & 正式客户端发送任务跨重启复用**：目前直连 Pull 中断后需手动重发，正式客户端 UI 重启后发送任务需重新选择；计划下一阶段增加持久化出站任务表与 Pull 恢复状态机。
+2. **Pull-Read 帧序号/确认游标**：当前 20 字节 GATT Read 若中途蓝牙断链需重发当前握手；后续可增加帧序号支持单帧重传。
+3. **核心大文件继续按领域拆分**：`core/ztransfer-core/src/{server.rs, client.rs, direct_link.rs, engine.rs}` 超过 1,100 行，后续在功能稳定后可进一步拆为子模块目录。
+4. **双端多选蓝牙队列终态同步**：当前方案 A 顺序队列已独立解耦在 `send_queue.rs` / `BleSendQueue.ets`，后续可升级为精准等待单台传输终态并扩展为感染式/接力分发。

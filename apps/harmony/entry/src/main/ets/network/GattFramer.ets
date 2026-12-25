@@ -60,6 +60,9 @@ export class GattFrameBuffer {
 export function encodeGattFrames(jsonText: string, maxChunkBytes: number): ArrayBuffer[] {
   const enc = new util.TextEncoder();
   const payload = enc.encodeInto(jsonText);
+  if (payload.byteLength > 65535) {
+    throw new Error(`GATT payload length ${payload.byteLength} exceeds 16-bit frame limit (65535)`);
+  }
   const full = new Uint8Array(4 + payload.byteLength);
   full[0] = 0x5A;
   full[1] = 0x54;

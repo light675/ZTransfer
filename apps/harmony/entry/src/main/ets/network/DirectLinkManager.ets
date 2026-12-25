@@ -3,13 +3,12 @@
 
 /**
  * HarmonyOS NEXT router-less Direct-Link Coordinator (v0.5):
- * - Reverse-GATT Beacon Wakeup: When Windows initiates a send, Windows flips `has_pending_offer`
- *   (bit 4) in its `0xFE74` ServiceData beacon; HarmonyOS immediately connects its reliable GATT
- *   client to Windows' `0xFE74` GATT server, pulls the offer, and hosts the DHCP-backed P2P AP!
- * - Lossless 20-byte Pull-Read: Instead of relying on unconfirmed 22-frame Notify bursts that can
- *   drop frames over BLE, HarmonyOS pulls Windows' replies via ATT-acknowledged
- *   `readCharacteristicValue()` (20B/frame, woken immediately by a 1-byte Notify doorbell).
- * - Non-blocking `teardownTemporaryNetwork()` prevents ArkUI jank on "关闭直连".
+ * - Reverse-GATT Beacon Wakeup: When Windows initiates a send, Windows sets `has_pending_offer`
+ *   (bit 4) in its `0xFE74` ServiceData beacon; HarmonyOS connects its GATT client to Windows'
+ *   `0xFE74` GATT server, pulls the offer, and hosts the DHCP-backed Wi-Fi P2P AP (`192.168.49.1`).
+ * - 20-byte GATT Pull-Read: HarmonyOS polls Windows' `PAIRING_CHAR` via ATT-level
+ *   `readCharacteristicValue()` (20B/frame) rather than unconfirmed 22-frame Notify bursts.
+ * - Non-blocking `teardownTemporaryNetwork()` clears active GATT/P2P state without UI jank.
  */
 
 import { abilityAccessCtrl, common, Permissions } from '@kit.AbilityKit';
@@ -637,8 +636,8 @@ export class DirectLinkManager {
   }
 
   /**
-   * Losslessly pull ONE complete framed JSON packet from Windows' `PAIRING_CHAR` via
-   * ATT-acknowledged `readCharacteristicValue()` calls (20 bytes per read -> 0% packet loss!).
+   * Pull ONE complete framed JSON packet from Windows' `PAIRING_CHAR` via
+   * ATT-level `readCharacteristicValue()` polling (20 bytes per read).
    */
   private async pullOnePacketFromServer(
     client: ble.GattClientDevice,
@@ -939,25 +938,33 @@ export class DirectLinkManager {
       const respPacket = this.bridge.bleSubmitReceiverPin(sessionId, pin, trustLongTerm, roleSwapCreds);
       await this.writeFramedPacket(rev.client, rev.pairChar, respPacket);
 
-      // Pull Windows' `PinDirectCommit` (or `Reject` on wrong PIN) losslessly!
-      const replyJson = await this.pullOnePacketFromServer(rev.client, rev.pairChar, 15000);
+      // Pull Windows' `PinDirectCommit` (or `Reject` on wrong PIN) via GATT Read!
+      let replyJson: string | undefined = undefined;
+      try {
+        replyJson = await this.pullOnePacketFromServer(rev.client, rev.pairChar, 15000);
+      } catch (err) {
+        this.releaseReverseSession(sessionId, rev);
+        throw new Error(err instanceof Error ? err.message : String(err));
+      }
       if (!replyJson) {
+        this.releaseReverseSession(sessionId, rev);
         throw new Error('等待电脑确认配对结果超时');
       }
       const nextAction = this.bridge.bleHandlePacket(replyJson);
       this.debugLog(`reverse-GATT post-PIN action=${nextAction.action}`);
       if (nextAction.action === 'wait_on_hosted_ap') {
-        this.reverseClientSessions.delete(sessionId);
-        this.closeClientSafe(rev.client);
-        this.reverseCooldownMs.set(rev.peer.ble_address, Date.now() + 5000);
-        this.reverseBusyDevices.delete(rev.peer.ble_address);
+        this.releaseReverseSession(sessionId, rev);
         this.markConnectedAfterHostedApCommit(
           nextAction.peer_fingerprint ?? '',
           nextAction.peer_nickname ?? rev.peer.nickname,
           rev.peer.ble_address
         );
       } else if (nextAction.action === 'failed') {
-        this.emitStatus(this.status, nextAction.reason ?? '6 位配对码不正确，请重试', true);
+        const msg = nextAction.reason ?? '6 位配对码不正确，请重试';
+        if (!msg.includes('剩余')) {
+          this.releaseReverseSession(sessionId, rev);
+        }
+        this.emitStatus(this.status, msg, true);
       }
       return;
     }
@@ -1154,7 +1161,7 @@ export class DirectLinkManager {
         await this.writeFramedPacket(client, pairChar, action.packet);
         return false;
       }
-      if (action.action === 'wait_on_hosted_ap' && action.reply_packet) {
+      if (action.action === 'wait_on_hosted_ap') {
         const targetFp = action.peer_fingerprint && action.peer_fingerprint.length > 0
           ? action.peer_fingerprint
           : (peer.trusted_fingerprint ?? '');
@@ -1165,7 +1172,10 @@ export class DirectLinkManager {
           this.bridge.publishPullOffers(targetFp, localPaths);
           this.debugLog(`published ${localPaths.length} pull offer(s) for peer_fp=${targetFp.slice(0, 12)}`);
         }
-        await this.writeFramedPacket(client, pairChar, action.reply_packet);
+        // Only write back `PinDirectCommit` (avoid echoing redundant `TrustedDirectReply` packets).
+        if (action.reply_packet && action.reply_packet['kind'] === 'pin_direct_commit') {
+          await this.writeFramedPacket(client, pairChar, action.reply_packet);
+        }
         const ssid = this.wifiHost.getActiveSsid();
         const nextPeers = this.upsertConnectedPeer({
           peerFingerprint: targetFp,
@@ -1263,7 +1273,20 @@ export class DirectLinkManager {
     }
   }
 
+  private releaseReverseSession(sessionId: string, rev: ReverseClientSession): void {
+    this.reverseClientSessions.delete(sessionId);
+    this.closeClientSafe(rev.client);
+    this.reverseCooldownMs.set(rev.peer.ble_address, Date.now() + 4000);
+    this.reverseBusyDevices.delete(rev.peer.ble_address);
+  }
+
   teardownTemporaryNetwork(): void {
+    // Release any lingering Reverse-GATT client sessions so devices never stay stuck busy.
+    this.reverseClientSessions.forEach((rev: ReverseClientSession) => {
+      this.closeClientSafe(rev.client);
+    });
+    this.reverseClientSessions.clear();
+    this.reverseBusyDevices.clear();
     try {
       this.bridge.stopDirectPullWatcher();
     } catch {

@@ -720,6 +720,29 @@ async fn handle_put_chunk(
         )));
     }
 
+    // Check SQLite BEFORE touching the staging temp file so a conflicting chunk NEVER
+    // overwrites previously committed valid bytes on disk!
+    if let Some((prev_sha, committed_bytes)) = state
+        .store
+        .get_committed_chunk_sha(transfer_id, chunk_index)?
+    {
+        if prev_sha != actual_sha {
+            return Err(CoreError::ChunkConflict(format!(
+                "chunk {chunk_index} already committed with different digest"
+            )));
+        }
+        return json_response(
+            StatusCode::OK,
+            &ChunkAckResponse {
+                transfer_id: transfer_id.to_string(),
+                chunk_index,
+                committed: true,
+                already_committed: true,
+                committed_bytes,
+            },
+        );
+    }
+
     let recv_dir = effective_receive_dir(&state, peer, Some(transfer_id));
     if let Err(err) = state
         .fault_injector
@@ -1156,6 +1179,27 @@ async fn handle_put_bundle(
         ));
     }
 
+    // Check SQLite BEFORE unpacking/writing files so bundle replays NEVER create duplicate renamed copies!
+    if let Some((prev_sha, prev_files)) = state
+        .store
+        .get_committed_bundle_sha(batch_id, bundle_index)?
+    {
+        if prev_sha != actual_sha {
+            return Err(CoreError::ChunkConflict(format!(
+                "bundle {bundle_index} already committed with different digest"
+            )));
+        }
+        return json_response(
+            StatusCode::OK,
+            &BundleAckResponse {
+                batch_id: batch_id.to_string(),
+                bundle_index,
+                files_committed: prev_files as usize,
+                already_committed: true,
+            },
+        );
+    }
+
     let entries = tokio::task::spawn_blocking(move || unpack_small_file_bundle(&raw))
         .await
         .map_err(|e| CoreError::Transport(format!("bundle unpack failed: {e}")))??;
@@ -1199,17 +1243,34 @@ async fn handle_put_bundle(
     )
 }
 
+/// Write a small bundle entry via a temporary sibling file (`sync_data` + atomic rename)
+/// so an interrupted write never leaves a truncated file at `dest`.
 fn write_small_file_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(dest)?;
-    write_all_at(&f, 0, bytes)?;
-    f.sync_data()?;
+    let tmp_name = format!(".ztransfer-small-{}.part", uuid::Uuid::new_v4().simple());
+    let tmp_path = dest
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(tmp_name);
+    let write_res = (|| -> Result<()> {
+        let f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)?;
+        write_all_at(&f, 0, bytes)?;
+        f.sync_data()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = atomic_commit_file(&tmp_path, dest) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
     Ok(())
 }
 

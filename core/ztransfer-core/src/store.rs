@@ -423,6 +423,21 @@ impl StateStore {
         .map_err(CoreError::from)
     }
 
+    pub fn get_committed_bundle_sha(
+        &self,
+        batch_id: &str,
+        bundle_index: u64,
+    ) -> Result<Option<(String, u64)>> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        conn.query_row(
+            "SELECT raw_sha256, file_count FROM committed_bundles WHERE batch_id = ?1 AND bundle_index = ?2",
+            params![batch_id, bundle_index as i64],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64)),
+        )
+        .optional()
+        .map_err(CoreError::from)
+    }
+
     pub fn record_committed_bundle(
         &self,
         batch_id: &str,
@@ -606,6 +621,34 @@ impl StateStore {
             final_sha256: r.get(17)?,
             last_error: r.get(18)?,
         })
+    }
+
+    /// Query whether `(transfer_id, chunk_index)` is already committed in SQLite BEFORE
+    /// writing to the staging temp file, preventing conflicting chunks from corrupting committed data.
+    pub fn get_committed_chunk_sha(
+        &self,
+        transfer_id: &str,
+        chunk_index: u64,
+    ) -> Result<Option<(String, u64)>> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT sha256 FROM received_chunks WHERE transfer_id = ?1 AND chunk_index = ?2",
+                params![transfer_id, chunk_index as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match existing {
+            Some(sha) => {
+                let committed_bytes: i64 = conn.query_row(
+                    "SELECT committed_bytes FROM transfers WHERE transfer_id = ?1",
+                    params![transfer_id],
+                    |r| r.get(0),
+                )?;
+                Ok(Some((sha, committed_bytes as u64)))
+            }
+            None => Ok(None),
+        }
     }
 
     /// Record a durable chunk commit AFTER chunk bytes were verified and fsynced.

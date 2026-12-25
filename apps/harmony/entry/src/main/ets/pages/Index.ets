@@ -3,7 +3,7 @@
 
 import { common } from '@kit.AbilityKit';
 import { DeviceListsPanel } from '../components/DeviceListsPanel';
-import { pickFilesToSend, PickedFile } from '../storage/FileChunker';
+import { pickFilesToSend, PickedFile } from '../storage/FilePicker';
 import {
   acquirePublicDownloadDir,
   classifyStandaloneMedia,

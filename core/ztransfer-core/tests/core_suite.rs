@@ -330,7 +330,7 @@ async fn test_over_4gib_64bit_offset_storage_sqlite_and_mtls_chunk_put() {
 
 #[tokio::test]
 async fn test_out_of_order_duplicate_and_bad_digest_chunks() {
-    let (dir, _sid, _cid, _store, server, client) =
+    let (dir, _sid, _cid, store, server, client) =
         setup_paired_env(AcceptPolicy::AutoAccept, FaultInjector::none()).await;
     let chunk_size: u32 = 8 * 1024;
     let src = dir.path().join("ooo.bin");
@@ -447,6 +447,14 @@ async fn test_out_of_order_duplicate_and_bad_digest_chunks() {
         .await
         .unwrap_err();
     assert!(matches!(conflict_err, CoreError::ChunkConflict(_)));
+
+    // Verify original committed chunk 0 bytes on disk were NOT corrupted by the rejected conflict!
+    let rec = store.get_transfer(tid).unwrap().unwrap();
+    let on_disk = std::fs::read(&rec.temp_path).unwrap();
+    assert_eq!(
+        &on_disk[..chunk_size as usize],
+        &data[..chunk_size as usize]
+    );
 
     server.shutdown().await;
 }

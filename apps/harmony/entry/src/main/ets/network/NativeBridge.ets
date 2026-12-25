@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Strictly typed ArkTS bridge to `libztransfer_napi.so` (shared Rust core).
- * Runs LAN discovery, 3-tier visibility, SPAKE2 6-digit PIN pairing, mTLS 1.3,
- * 3-tier adaptive Zstd compression, SQLite WAL resume, and encrypted BLE Direct-Link
- * rendezvous natively off the UI thread.
+ * Strictly typed ArkTS wrapper for `libztransfer_napi.so` (shared Rust core).
+ * Background mTLS server, LAN discovery, and transfer I/O run on a native Tokio
+ * multi-thread runtime; `initNode` / `getState` execute brief synchronous FFI calls.
  */
 import ztransferNative from 'libztransfer_napi.so';
 import { fileIo as fs, fileUri } from '@kit.CoreFileKit';
@@ -534,6 +533,7 @@ export async function resolveUrisToSendablePaths(
     }
   }
 
+  const batchStamp = `${Date.now()}_${Math.floor(Math.random() * 100000)}`;
   for (let i = 0; i < uris.length; i++) {
     const uri = uris[i];
     if (!uri.startsWith('file://')) {
@@ -554,8 +554,16 @@ export async function resolveUrisToSendablePaths(
 
     const decoded = decodeURIComponent(uri);
     const slash = decoded.lastIndexOf('/');
-    const baseName = slash >= 0 ? decoded.slice(slash + 1) : `shared_${Date.now()}_${i}`;
-    const destPath = `${stageDir}/${baseName}`;
+    const baseName = slash >= 0 ? decoded.slice(slash + 1) : `shared_${batchStamp}_${i}`;
+    // Isolate each staged file in a unique subdirectory so two picked URIs with the same
+    // basename (e.g. `IMG_001.jpg` from different folders) never overwrite each other.
+    const itemDir = `${stageDir}/${batchStamp}_${i}`;
+    try {
+      fs.mkdirSync(itemDir);
+    } catch {
+      // Directory already exists.
+    }
+    const destPath = `${itemDir}/${baseName}`;
 
     const src = await fs.open(uri, fs.OpenMode.READ_ONLY);
     const dst = await fs.open(
@@ -570,10 +578,25 @@ export async function resolveUrisToSendablePaths(
         if (n <= 0) {
           break;
         }
-        await fs.write(dst.fd, buf, { offset: offset, length: n });
+        let written = 0;
+        while (written < n) {
+          const slice = written === 0 ? buf : buf.slice(written, n);
+          const w = await fs.write(dst.fd, slice, { offset: offset + written, length: n - written });
+          if (w <= 0) {
+            throw new Error(`缓存待发文件失败：短写中断 (${written}/${n})`);
+          }
+          written += w;
+        }
         offset += n;
       }
       await fs.fsync(dst.fd);
+    } catch (err) {
+      try {
+        await fs.unlink(destPath);
+      } catch {
+        // Ignore cleanup failure
+      }
+      throw new Error(err instanceof Error ? err.message : String(err));
     } finally {
       await fs.close(src);
       await fs.close(dst);

@@ -30,9 +30,9 @@ pub const HDR_FILE_VERSION: &str = "x-ztransfer-file-version-hash";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransferDirection {
-    /// Client (phone) pushes chunks to Server (PC).
+    /// HTTP/mTLS client pushes file chunks (`PUT`) to the peer's HTTP/mTLS server.
     Upload,
-    /// Client (phone) pulls chunks from Server (PC).
+    /// HTTP/mTLS client pulls offered file chunks (`GET`) from the peer's HTTP/mTLS server.
     Pull,
 }
 

@@ -3,18 +3,20 @@
 
 //! Router-less Direct-Link rendezvous over BLE GATT + temporary Wi-Fi Direct / P2P AP.
 //!
-//! Architecture ("Initiator as Hub" with automatic Role-Swap fallback):
+//! Architecture (Role-Swap + Reverse-GATT Beacon Wakeup):
 //! 1. Discovery over BLE strictly obeys 3-tier visibility (`Everyone`, `TrustedOnly`, `Invisible`).
 //! 2. Temporary AP credentials (`ssid`, `passphrase`, `host_ip`, `https_port`) are NEVER broadcast
 //!    in plaintext. They are always authenticated & encrypted with AES-256-GCM (HKDF-SHA256):
-//!    - **Trusted peer**: uses the existing paired `session_secret` (zero PIN!).
+//!    - **Trusted peer**: uses the existing paired `session_secret` (zero PIN).
 //!    - **New peer**: runs 6-digit PIN SPAKE2 over BLE GATT (2-min TTL, 5-attempt lockout),
 //!      binds both devices' TLS cert fingerprints, and seals the temporary AP credentials under
 //!      the SPAKE2-derived key.
-//! 3. Initiator hosts the temporary AP by default (`wifiManager.createGroup` on HarmonyOS or
-//!    `WiFiDirectAdvertisementPublisher` on Windows). If the initiator's NIC cannot host an AP,
-//!    it sets `role_swap_requested = true` and the receiver hosts the temporary AP instead.
-//! 4. Once joined to the temporary AP, file transfer runs verbatim over `ztransfer-core` mTLS 1.3.
+//! 3. For Windows <-> HarmonyOS links, HarmonyOS acts as the DHCP-backed Wi-Fi P2P Group Owner
+//!    (`192.168.49.1`): when HarmonyOS initiates it hosts directly (`InitiatorHosts`); when
+//!    Windows initiates it requests Role-Swap (`ReceiverHosts`) via the beacon wakeup flag so
+//!    HarmonyOS reverse-connects over BLE GATT and hosts the temporary P2P AP.
+//! 4. Once Windows joins HarmonyOS's temporary P2P AP, data transfer runs over mTLS 1.3
+//!    (Windows outbound `Upload` for Win->HarmonyOS, Windows outbound `Pull` for HarmonyOS->Win).
 
 use crate::crypto::now_unix_secs;
 use crate::discovery::{compute_trusted_tag, VisibilityMode, TRUSTED_TAG_SLOT_SECS};

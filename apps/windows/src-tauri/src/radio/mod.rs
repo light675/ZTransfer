@@ -78,9 +78,14 @@ pub struct BleQueueTarget {
     pub trusted_fp: Option<String>,
 }
 
-/// Pending Windows-initiated BLE send waiting for HarmonyOS to reverse-connect & pull the offer.
+/// Pending Windows-initiated BLE send waiting for the intended peer to reverse-connect & pull.
+/// Bound strictly to `session_id` (and optional `expected_trusted_fp`) so another device's
+/// concurrent handshake can NEVER claim this send payload.
+/// Concurrency invariant: at most ONE outbound BLE direct-link send is active at a time.
 #[derive(Debug)]
 pub struct PendingOutboundBleSend {
+    pub session_id: String,
+    pub expected_trusted_fp: Option<String>,
     pub ble_address: String,
     pub target_nickname: String,
     pub paths: Vec<String>,
@@ -105,9 +110,15 @@ pub struct DirectLinkUiStatus {
 }
 
 /// Length-prefixed GATT frame helper matching HarmonyOS `GattFramer.ets`.
-pub fn encode_gatt_frames(json_text: &str, max_chunk_bytes: usize) -> Vec<Vec<u8>> {
+/// Rejects payloads larger than `u16::MAX` (65,535 bytes) to prevent 16-bit header overflow.
+pub fn encode_gatt_frames(json_text: &str, max_chunk_bytes: usize) -> Result<Vec<Vec<u8>>, String> {
     let payload = json_text.as_bytes();
     let len = payload.len();
+    if len > u16::MAX as usize {
+        return Err(format!(
+            "GATT payload length {len} exceeds 16-bit frame limit (65535)"
+        ));
+    }
     let mut full = Vec::with_capacity(4 + len);
     full.push(0x5A);
     full.push(0x54);
@@ -116,7 +127,7 @@ pub fn encode_gatt_frames(json_text: &str, max_chunk_bytes: usize) -> Vec<Vec<u8
     full.extend_from_slice(payload);
 
     let step = max_chunk_bytes.max(20);
-    full.chunks(step).map(|c| c.to_vec()).collect()
+    Ok(full.chunks(step).map(|c| c.to_vec()).collect())
 }
 
 #[derive(Default)]

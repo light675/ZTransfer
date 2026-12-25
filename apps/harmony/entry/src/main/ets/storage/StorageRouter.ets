@@ -99,21 +99,38 @@ export async function acquirePublicDownloadDir(
   return rootPath;
 }
 
+async function writeAllToFd(fd: number, buf: ArrayBuffer, offset: number, length: number): Promise<void> {
+  let written = 0;
+  while (written < length) {
+    const slice = written === 0 ? buf : buf.slice(written, length);
+    const n = await fs.write(fd, slice, { offset: offset + written, length: length - written });
+    if (n <= 0) {
+      throw new Error(`写入相册文件失败：短写中断 (${written}/${length})`);
+    }
+    written += n;
+  }
+}
+
 async function streamCopyPathToUri(srcPath: string, destUri: string): Promise<void> {
+  const srcStat = await fs.stat(srcPath);
+  const expectedSize = srcStat.size;
   const src = await fs.open(srcPath, fs.OpenMode.READ_ONLY);
   const dst = await fs.open(destUri, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+  let totalWritten = 0;
   try {
     const buf = new ArrayBuffer(1024 * 1024);
-    let offset = 0;
     while (true) {
-      const n = await fs.read(src.fd, buf, { offset: offset, length: buf.byteLength });
+      const n = await fs.read(src.fd, buf, { offset: totalWritten, length: buf.byteLength });
       if (n <= 0) {
         break;
       }
-      await fs.write(dst.fd, buf, { offset: offset, length: n });
-      offset += n;
+      await writeAllToFd(dst.fd, buf, totalWritten, n);
+      totalWritten += n;
     }
     await fs.fsync(dst.fd);
+    if (totalWritten !== expectedSize) {
+      throw new Error(`相册文件写入不完整 (${totalWritten}/${expectedSize} 字节)，已保留原文件`);
+    }
   } finally {
     await fs.close(src);
     await fs.close(dst);
