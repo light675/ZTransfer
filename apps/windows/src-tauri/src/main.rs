@@ -300,8 +300,7 @@ fn default_data_dir() -> PathBuf {
 
 fn default_downloads_dir(data_dir: &std::path::Path) -> PathBuf {
     std::env::var_os("USERPROFILE")
-        .or_else(|_| std::env::var_os("HOME").ok_or(()))
-        .ok()
+        .or_else(|| std::env::var_os("HOME"))
         .map(|h| PathBuf::from(h).join("Downloads").join("ZTransfer"))
         .unwrap_or_else(|| data_dir.join("Downloads"))
 }
