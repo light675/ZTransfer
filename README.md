@@ -1,52 +1,60 @@
 # ZTransfer
 
-Zero-config, local-only bidirectional large-file & folder transfer between **HarmonyOS NEXT** smartphones and **Windows** PCs — over **LAN** or **router-less BLE + temporary Wi-Fi P2P Direct-Link**, with 6-digit PIN SPAKE2 + mTLS 1.3 security, adaptive Zstd compression, and crash-safe breakpoint resume.
+**0.8.8 · Windows 与原生鸿蒙手机互传文件和文件夹**
 
-> **Status (v0.5)**: Linux core / v0.2 / direct-link / multi-process recovery suite (**28/28 passing**) and HarmonyOS unsigned debug HAP with native Rust N-API (`arm64-v8a` + `x86_64`) verified on Linux. Windows `.exe` builds and real-device wireless acceptance (nova 14 Pro ↔ Windows 11) run on local Windows + HarmonyOS hardware — see [docs/STATUS.md](docs/STATUS.md) and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+两端连在同一个可互访的局域网时，可以在设备列表直接发送。起初连着不同网络，或校园网隔离了两台设备时，可以扫码建立临时热点。文件通过本地 Wi-Fi 加密传输，无需账号和云端中转。两台设备需要在附近。
 
-## Highlights (v0.5)
+## 第一次传文件
 
-- **LAN + Router-less Direct-Link (Campus Wi-Fi AP-Isolation Friendly)**:
-  - **LAN**: Automatic multi-NIC UDP multicast/broadcast discovery with zero IP/port/fingerprint configuration.
-  - **Router-less BLE + Wi-Fi P2P**: Compact 10–22 byte BLE beacons (`0xFE74` / `0x5A54`) + **Reverse-GATT wakeup** + **20-byte ATT Pull-Read** + **Role-Swap** so HarmonyOS hosts a DHCP-backed temporary Wi-Fi P2P AP (`192.168.49.1`) and Windows connects outbound for both Push (`Win -> HarmonyOS`) and Pull (`HarmonyOS -> Win`), avoiding Windows Public Firewall inbound drops.
-- **6-Digit PIN Security Without Compromise**:
-  - Three-tier visibility: `所有人可见` / `仅信任设备` (15-min rotating 12-byte anonymous HMAC tags) / `不可见`.
-  - Short-lived 6-digit PIN (**SPAKE2 + TLS 1.3** certificate-bound key confirmation, 2-min TTL, 5-attempt lockout) + optional **Long-Term Trust** (zero-PIN thereafter) and per-device **Auto-Accept**.
-- **Clean 3-List Device UI & Mutually Exclusive Multi-Select**:
-  - Separate **「已连接设备」**, **「局域网设备」**, and **「蓝牙发现设备」** lists (connected peers are automatically hidden from discovery lists to eliminate duplicates).
-  - Mutually exclusive LAN multi-select and BLE sequential queue multi-select (`send_queue.rs` / `BleSendQueue.ets`, cleanly decoupled for future epidemic/mesh dissemination).
-- **Platform-Native Storage UX**:
-  - **Windows**: Native file/folder pickers & OS drag-and-drop; permanently persisted default receive directory (SQLite `app_settings`); per-transfer **「保存到默认目录 / 另存为... / 拒绝」**.
-  - **HarmonyOS NEXT**: System Share entry (`ohos.want.action.sendData`); standalone received images/videos route automatically to system Gallery (`来源相册 → ZTransfer` with full-write verification before temp cleanup); folders & other files save to `文件管理 → Download → org.ztransfer.harmony/`.
-- **Smart Folder Transfer & 3-Tier Adaptive Zstd Compression**:
-  - Preserves directory trees and empty folders verbatim; non-overwriting conflict rename (`Name (1)`).
-  - Tier 1 extension fast-skip; Tier 2 chunk-0 Zstd level-1 speed/ratio probe (auto-falls back to Raw so total transfer time never degrades); Tier 3 `< 1 MiB` streaming small-file bundles (`ZTFB\x01`).
+1. 打开两端的 Wi-Fi 和 ZTransfer。先看“同网设备”。找到对方后直接选文件发送，第一次按提示核对六位配对码。如果确定网络互通但没有发现对方，点电脑上的“同网未发现？显示普通码”，再用手机扫码。
+2. 如果设备无法互访，先暂停依赖当前网络的任务。点电脑的“显示热点码并自动加入”，保持扫码窗口打开。手机用 ZTransfer 扫码，确认“开启热点”或“开启并发送”。电脑会查找并尝试加入这次生成的热点。等到“已完成配对”后，两个方向都能发文件。要由电脑开热点或手动确认切网，选“更多方式”。
+3. 在发送端选择内容。电脑支持拖入文件和文件夹。手机可点“照片和视频”从图库选择，也支持系统文件选择器、系统分享和应用收件箱。“选择文件夹”里点“打开”查看下一级，点“添加”选择整个目录。
+4. 选择设备后点“发送”。接收端核对设备、文件、大小与保存位置，手机点“确认接收”，电脑点“接收”。除非事先开启该可信设备的自动接收，否则都需要确认。
+5. 在手机的“记录”或电脑的“传输记录”查看结果。电脑默认保存到当前用户的 `Downloads\ZTransfer`。手机设置可切换“下载目录”和“应用内”。若文件需要出现在图库，请在接收完成后手动保存。
 
-## Documentation Index
+如果已选“开启并发送”，配对成功后无需再点发送。传输完成后在两端结束本次热点直传。详见[使用指南](docs/user-guide.md)。
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Modular crate/module map, data flows, and extension points
-- [docs/STATUS.md](docs/STATUS.md) — Current iteration status, verified builds/tests, and active backlog
-- [docs/protocol-v1.md](docs/protocol-v1.md) — Wire protocol (`ztransfer/1`, v0.2 LAN/SPAKE2/compression, v0.5 Direct-Link/Reverse-GATT)
-- [docs/resume-consistency.md](docs/resume-consistency.md) — Crash-recovery & commit-ordering invariants
-- [docs/real-device-test-plan.md](docs/real-device-test-plan.md) — Dual-device wireless acceptance & benchmark matrix
-- [tests/README.md](tests/README.md) — Automated test suite catalog
+一次性二维码等同临时配对凭据。不要把截图和口令发到交流群或问题报告里。遇到同名文件时默认保留双方的文件。先用小文件双向试传，再发送大文件。
 
-## Quick Verification
+## 传输被打断时
 
-- **Linux Core, Direct-Link & Multi-Process Recovery (28 tests)**:
-  ```bash
-  ./scripts/verify-linux.sh
-  ```
-- **HarmonyOS Unsigned Debug HAP (including `arm64-v8a` & `x86_64` `libztransfer_napi.so`)**:
-  ```bash
-  ./scripts/build-harmony.sh
-  ```
-- **Windows Desktop Client & HarmonyOS N-API `.so` (Windows PowerShell)**:
-  ```powershell
-  cargo build --release --manifest-path apps\windows\src-tauri\Cargo.toml
-  powershell -ExecutionPolicy Bypass -File scripts\build-harmony-rust-napi.ps1 -SdkRoot "E:\HuaWei\SDK"
-  ```
+- 在原发送记录点“继续”。重启、换地址或临时配对失效时，先与原设备重新配对。请保留原文件和接收位置，文件版本发生变化需要重新选择。
+- 处理大文件时，接收端会核对已写入的块。文件夹里的“本批写入”表示当前正在保存的文件数，“已确认”只计算持久化的回执。以任务显示“已完成”为准。
+- “暂停”保留继续传输所需的数据。“取消”移除发送任务。“丢弃未完成数据”需要二次确认，只清理接收方可确认归属的暂存文件。清除历史记录会保留已接收的文件。
+- 下载目录可能需要额外空间导出。空间较少时，可先把新任务改为接收到应用内。卸载应用或清除应用数据前，请先把需要的应用内文件另存到系统目录。
+- 局域网发现、普通扫码、配对码和热点直传最终使用相同的传输引擎。历史蓝牙链路保持冻结。热点码不能用于异地连接。
 
-## License
+## 构建与验证
 
-Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) and [docs/dependencies.md](docs/dependencies.md).
+从工程根目录运行。PowerShell 使用已安装的 Rust、Node.js、DevEco Studio 以及配置好的构建环境。离线参数要求已有相应依赖缓存和 Rust 目标。
+
+```powershell
+# 编译 Windows 客户端，运行核心、界面和隔离启动检查
+pwsh -File scripts/verify-windows.ps1 -Offline -Release -BrowserUI -SelfCheck
+
+# 已配置自己的本机调试签名时，重建两种 ABI 并验签。无签名配置时去掉 -Signed
+pwsh -File scripts/build-harmony-debug.ps1 -DevEcoHome $env:DEVECO_HOME -Python python -Offline -Signed
+
+# 构建单独包名的 x86_64 调试 HAP 及 Windows 测试端
+pwsh -File scripts/build-emulator.ps1 -DevEcoHome $env:DEVECO_HOME -Offline
+```
+
+手机调试包、模拟器往返测试、故障注入、吞吐对照和执行范围见 [测试手册](tests/README.md)。本地签名配置、设备授权文件、应用数据和测试产物禁止提交到仓库。
+
+## 构建范围
+
+Windows 客户端、鸿蒙调试包和鸿蒙 Release 应用包已在 Windows 主机构建。DevEco 模拟器演练覆盖双向传输和中断恢复，其中无线接入与地址分配使用模拟接口。物理设备建网、休眠恢复和长时间大文件传输见[真机测试计划](docs/real-device-test-plan.md)。详见[验证结果](docs/STATUS.md)。
+
+## 开发资料
+
+| 主题 | 入口 |
+| --- | --- |
+| 当前可用功能与已知限制 | [试用与排障](docs/user-guide.md) |
+| 实际实现与模块边界 | [架构](docs/ARCHITECTURE.md) |
+| 清单、配对和接口 | [协议](docs/protocol-v1.md) |
+| 断点、重放与落盘顺序 | [恢复一致性](docs/resume-consistency.md) |
+| 真机试用、验收与记录模板 | [真机测试计划](docs/real-device-test-plan.md) |
+| 通过 AppTest 邀请试用 | [打包、上传与分发](docs/apptest.md) |
+| 构建与测试证据 | [进度记录](docs/STATUS.md) |
+
+自有代码使用 [Apache License 2.0](LICENSE)。分发前核对 [NOTICE](NOTICE) 与 [第三方依赖清单](docs/dependencies.md)。

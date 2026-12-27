@@ -1,46 +1,51 @@
-# ZTransfer Breakpoint Resume & Crash Consistency Rules
+# 断点续传与文件交付
 
-This document specifies the non-negotiable durability ordering, fault-injection points, and expected recovery states required by `AGENTS.md` §6 and §8.
+应用以接收端已经记账的分块和小文件组为依据。发送端进度、网络已发送字节数、暂存文件长度和界面倒计时都不能独立证明内容已保存。
 
-## 1. Core Durability Ordering (Write-Ahead Rule)
+## 任务与文件身份
 
-A chunk is **NEVER** considered complete until ALL three steps finish in strict order:
+- 重启先核对原任务、传输方向、对端身份、清单和目标目录。临时配对失效时重新配对原设备。地址或端口可以变化。不能把旧任务切到另一台同名设备。
+- 目标目录按第一次同意结果持久化。新设置只用于新任务。普通本地目录就地暂存。鸿蒙公共下载可能先存储在应用内，导出需要额外可用空间。
+- 暂存路径限定在 `.ztransfer-staging`。单文件默认使用 `.ztransfer.part.<任务编号>`。首次登记前若路径已被占用，保留原件并使用带随机后缀的新路径。SQLite 记录路径和打开文件的身份。后续写入、发布和清理均核对归属，遇到替换、链接或不明身份时停止。旧版迁移还需核对旧归属记录。
+- 文件名和扩展名不能证明内容。若源文件大小、时间或版本变化，停止原任务。上传恢复时以当前源文件核对接收端已存块摘要集合，对旧版本响应仍保留兼容检查。最终校验按完整文件计算。
+- 正常顺序上传时，接收方确认后，使用已经打开的源文件按顺序计算完整摘要。发送方在发送结束和最终回执前核对文件版本，包含系统提供的变更时间。输入不是连续序列、使用自定义读取器、旧版本响应或文件系统不能提供所需信息时，保留完整核验路径。避免重复读取不能改变接收端的最终校验。
+- 遇到换网或热点断开，先恢复实际网络，再核对原设备身份并恢复原任务。临时 Wi-Fi 名称、IP、二维码会话和传输编号各自独立。暂停和源变化会尽力通知对方。断网时消息可能无法送达，最终以重新核对的分块和文件版本为准。
 
-1. **Verify**: Validate peer identity, authorization token, bounds (`offset == chunk_index * chunk_size`, `offset + length <= size_bytes`), and `SHA-256(bytes) == expected_chunk_sha256`.
-2. **Persist Data**: Write `bytes` at `offset` in the ZTransfer-owned temp file, then execute `File::sync_data()` (or `sync_all()`).
-3. **Commit Metadata**: Commit SQLite transaction (`PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;`) inserting into `received_chunks` and updating `transfers.committed_bytes`.
-4. **Acknowledge**: Send HTTP 200 ACK back to sender.
+## 分块落盘
 
-Batch commits follow the exact same invariant: write all chunks in batch -> `sync_data()` on temp file -> single SQLite transaction recording those chunks -> ACK.
+1. 校验配对会话、方向、授权范围、清单、块序号、偏移和长度。限制输入及解压长度，校验解压后的块 SHA-256。
+2. 上传可并行接收，同一任务的写入和 SQLite 事务串行。收到已提交的同一块及相同摘要时直接返回原回执。摘要不同则拒绝，不能改写之前已提交的数据。拉取可预读，按序落盘。
+3. `store/chunks.rs` 使用独占暂存文件的已登记身份，按偏移写入并调用 `sync_data`。随后在同一 SQLite 事务中更新 `received_chunks` 和 `committed_bytes`。连接使用 WAL 和 `synchronous=FULL`。
+4. 事务成功后才回复或报告进度。已写入但尚未记账的区域可以重写。磁盘满包括写入、同步和 SQLite 阶段。数据库本身无法写入时，错误状态未必能记下，下次恢复必须重新检查。
+5. `store/repair.rs` 对所有已记账块重新验证范围和摘要。损坏、缺失的块单独撤销，保留其余分块。遇到损坏会报告一次，后续从原记录继续。网络重试可产生额外流量，不把底层重传量当成有效进度。
 
-## 2. Finalization Ordering (Atomic Delivery Rule)
+## 最终交付
 
-When `committed_chunks == total_chunks` (including `0` for empty files):
+检查所有块和完整文件大小，流式计算完整 SHA-256。空文件也执行最终校验。校验通过才解析安全的最终路径、记录交付意图及文件身份并刷新文件。默认保留同名原件。
 
-1. Verify temp file exact length equals `expected_size_bytes`.
-2. Stream temp file in bounded buffers (never loading full file into RAM) to compute full-file `SHA-256`.
-3. Verify `computed_sha256 == expected_file_sha256`. On mismatch, mark transfer `corrupted_temp` and DO NOT deliver.
-4. Resolve safe destination path (rejecting traversal/symlink escapes, applying conflict policy `rename` by default — never silently overwriting).
-5. `sync_all()` temp file -> atomically move into destination path (same-directory staging guarantees atomic POSIX `rename` / Windows move) -> `fsync` parent directory.
-6. SQLite transaction updates transfer status to `completed`, stores `final_path` and `final_sha256`, removes temp-file ownership record.
-7. Send HTTP 200 completion receipt.
+Windows 用禁止覆盖的移动操作。支持无覆盖重命名的鸿蒙目录优先采用该能力。其他兼容目录可用硬链接加移除暂存名。跨卷或不支持这些操作的目录采用独占创建副本、登记新文件身份、复制并重新验证路径。复制期间文件管理器可能看到未写完的文件，请等待应用确认完成。
 
-## 3. Crash-Point & Expected Recovery Matrix
+交付后，事务写入最终位置、摘要和完成状态，清理暂存归属及交付意图。最后才发送完成回执。重启时若文件已移动，先核对原接收目录、预定路径、文件身份、长度和哈希。只有能够核实的成品可以补记成功。未完成导出需核对源与目标后才能继续。旧版缺乏完整记录时使用保守恢复条件。
 
-| Fault Injection Point | State at Crash | Expected State After Process Restart & Resume |
-|---|---|---|
-| `BeforeTempWrite` | No data written, DB has no chunk record | Chunk missing in DB -> sender transmits chunk cleanly |
-| `AfterTempWriteBeforeFsync` | Data written to OS page cache only, DB has no chunk record | DB does NOT claim chunk complete -> sender retransmits chunk and overwrites cleanly |
-| `AfterFsyncBeforeDbCommit` | Data synced to temp file, DB transaction NOT committed | DB does NOT claim chunk complete -> receiver requests chunk again; no unverified data assumed valid |
-| `AfterDbCommitBeforeAck` | Data synced AND DB committed, HTTP ACK lost | Sender reconnects, queries `/status`, sees chunk IS committed -> **does NOT retransmit valid committed chunk** |
-| `AfterFileCommitBeforeFinalizeDb` | Final file atomically placed at destination, DB still `in_progress` (temp file moved) | On finalize retry / restart: if temp file is gone, check recorded candidate final path & verify its size + SHA-256 -> if exact match, transition DB to `completed` **without creating duplicate file** |
-| `AfterFinalizeDbBeforeAck` | Final file delivered AND DB is `completed`, completion receipt lost | Sender queries `/status` or retries `/finalize` -> receives idempotent `completed` receipt with `final_sha256` -> **zero duplicate output files, zero re-upload** |
-| `SimulatedDiskFull` | Chunk write or preflight fails with `INSUFFICIENT_STORAGE` | Transfer transitions to `paused_insufficient_storage`; already committed chunks remain intact in DB/temp file; once space is freed, resume completes remaining chunks only |
-| `SourceFileMutated` | Source file modified (size, mtime, head/tail hash, or committed sample chunk hash changed) | Sender halts old task with `SOURCE_FILE_CHANGED`; refuses to mix old and new content; receiver does NOT corrupt or complete with mixed versions |
-| `CorruptedTempFile` | External corruption alters temp file before finalize | Final streaming SHA-256 check catches mismatch; returns `TEMP_FILE_CORRUPTED`; does NOT move corrupt file into destination; preserves recoverable error state |
+## 文件夹与小文件
 
-## 4. Temp File Ownership & Safe Cleanup
+接收端对整份计划做一次决定。大文件使用独立子任务和分块回执。小文件以组为单位传输，组内逐一规划名称、登记暂存身份、保存并校验。并行保存只更新本批处理数，整组成功并记账后才增加已确认数。恢复时重用已提交的组，未完成的组如果已有部分成品，先核对原有路径、文件身份和内容。空目录单独创建。文件夹整体没有一次性原子替换保证。
 
-- Every temporary file is created inside a dedicated staging directory `.ztransfer-staging/` (inside the target directory for atomic same-filesystem rename) with filename `.ztransfer.part.<transfer_id>`.
-- Creation is recorded in SQLite table `owned_temp_files(transfer_id, temp_path, created_at)`.
-- Cleanup operations ONLY delete files whose canonical path matches an entry in `owned_temp_files` AND resides inside `.ztransfer-staging/`. Arbitrary user files are never touched.
+任务中断后，晚到的兄弟任务回执可累计有效进度，保留原中断原因。下一次同一任务提议通过校验后恢复。清除已结束记录只改变列表。丢弃未完成数据通过单独的持久化清理请求处理，核对临时文件并保留成品。清理中断可重试，无法确认归属时保留原文件。
+
+## 故障检查表
+
+| 注入点或情形 | 恢复预期 |
+| --- | --- |
+| `BeforeTempWrite` | 没有该块回执，可以重发 |
+| `AfterTempWriteBeforeFsync` | 不能凭文件长度跳过该块 |
+| `AfterFsyncBeforeDbCommit` | 数据可能已落盘，仍按缺失块补传 |
+| `AfterDbCommitBeforeAck` | 验证已提交块，重试相同块时幂等回复 |
+| `AfterFileCommitBeforeFinalizeDb` | 核对交付意图和成品，再补记完成 |
+| `AfterFinalizeDbBeforeAck` | 复用原结果，不重复生成文件 |
+| `SimulatedDiskFull` | 暂停并保留有效块，空间足够后重试 |
+| 登记事务回滚 | 仅移除本次新建且身份匹配的空文件 |
+| 源文件变化、重名、链接或目标被替换 | 停止不安全的写入，保留既有文件 |
+| 进程被终止、重新配对和端口改变 | 从原任务重试，独立核对最终 SHA-256 和复用范围 |
+
+[测试手册](../tests/README.md) 列出可执行入口。进程终止、返回错误和模拟器测试均不能等同于真实断电、存储控制器故障或休眠验收。目录同步能力随平台和文件提供方变化。

@@ -4,6 +4,12 @@ Generated from locked `core/Cargo.lock` via `cargo metadata --offline` on 2026-1
 Project own code is licensed under **Apache-2.0** (see root `LICENSE` and `NOTICE`).
 Zero reference file-transfer projects (LocalSend, Syncthing, Flying Carpet) are used as dependencies.
 
+## 0.8 本地构建补充（2026-12-27）
+
+按两份 Cargo.lock 逐项比较本轮修改前后登记的外部 crate 名称与版本。核心锁文件有 160 组，桌面锁文件有 457 组，集合均未增加或移除条目。两份文件各自包含传递依赖，不能合并计算。下方旧表是核心项目的历史清单，并不等于桌面发行许可审查。
+
+Windows 桌面实际锁定 tauri 2.13.1、tauri-build 2.8.1、tauri-plugin-dialog 2.9.0。热点适配使用已锁定的 windows 0.62.2（项目别名 windows-hotspot，WiFiDirect、Devices_Enumeration、Security_Credentials 和 WinRT）、windows-future 0.3.2（异步接入确认）与 windows-sys 0.59.0（WLAN）。三者在 Windows Cargo.lock 中已有记录。0.8.1 将 windows-future 列为直接依赖，使用同一 crates.io 版本，许可证为 MIT OR Apache-2.0，随分发物保留所选许可文本和声明。windows 0.58.0 保留给默认关闭的 radio-prototype。鸿蒙无线调用使用 SDK 自带的 ConnectivityKit。独立二维码演练用开发机的 OpenCV 和 NumPy，不随 HAP 或 Windows 应用分发。
+
 ## Summary of License Audit (`core/Cargo.lock`)
 
 - Total external crates (direct + transitive): **160**

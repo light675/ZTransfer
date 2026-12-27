@@ -105,6 +105,9 @@ enum Commands {
         transfer_id: Option<String>,
         #[arg(long, default_value_t = DEFAULT_CHUNK_SIZE)]
         chunk_size: u32,
+        /// Allow only a single outstanding data request (comparison or low memory).
+        #[arg(long)]
+        single_stream: bool,
         #[arg(long, default_value = "rename")]
         conflict_policy: String,
     },
@@ -126,6 +129,9 @@ enum Commands {
         conflict_policy: String,
         #[arg(long)]
         fault_inject: Option<String>,
+        /// Disable read-ahead and keep only one chunk in memory.
+        #[arg(long)]
+        single_stream: bool,
     },
     /// Query durable transfer status from a paired ZTransfer server.
     Status {
@@ -286,6 +292,7 @@ async fn run(cli: Cli) -> ztransfer_core::error::Result<()> {
             relative_path,
             transfer_id,
             chunk_size,
+            single_stream,
             conflict_policy,
         } => {
             let identity = DeviceIdentity::load_from_file(&identity_file)?;
@@ -296,7 +303,8 @@ async fn run(cli: Cli) -> ztransfer_core::error::Result<()> {
                 )
             })?;
             let client =
-                ZTransferClient::new(server_addr, identity, peer_fingerprint, peer.session_secret)?;
+                ZTransferClient::new(server_addr, identity, peer_fingerprint, peer.session_secret)?
+                    .with_single_stream(single_stream);
             let tid = transfer_id.unwrap_or_else(|| Uuid::new_v4().to_string());
             let policy = if conflict_policy == "reject" {
                 ConflictPolicy::Reject
@@ -329,6 +337,7 @@ async fn run(cli: Cli) -> ztransfer_core::error::Result<()> {
             receive_dir,
             conflict_policy,
             fault_inject,
+            single_stream,
         } => {
             let identity = DeviceIdentity::load_from_file(&identity_file)?;
             let store = StateStore::open(&db)?;
@@ -338,7 +347,8 @@ async fn run(cli: Cli) -> ztransfer_core::error::Result<()> {
                 )
             })?;
             let client =
-                ZTransferClient::new(server_addr, identity, peer_fingerprint, peer.session_secret)?;
+                ZTransferClient::new(server_addr, identity, peer_fingerprint, peer.session_secret)?
+                    .with_single_stream(single_stream);
             let policy = if conflict_policy == "reject" {
                 ConflictPolicy::Reject
             } else {

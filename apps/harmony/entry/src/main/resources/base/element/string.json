@@ -1,7 +1,7 @@
 {
   "string": [
-    { "name": "module_desc", "value": "ZTransfer local encrypted file transfer module" },
-    { "name": "EntryAbility_desc", "value": "ZTransfer main entry ability" },
+    { "name": "module_desc", "value": "使用局域网加密收发文件" },
+    { "name": "EntryAbility_desc", "value": "与电脑或附近设备互传文件" },
     { "name": "EntryAbility_label", "value": "ZTransfer" },
     { "name": "perm_bluetooth_reason", "value": "用于近距离蓝牙发现、身份确认与本地连接协商" }
   ]

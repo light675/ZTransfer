@@ -48,3 +48,7 @@ windows-sys = { version = "0.59", features = [
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+# NTFS sparse files keep the >4 GiB boundary fixture small.
+windows-sys = { version = "0.59", features = ["Win32_System_IO", "Win32_System_Ioctl"] }

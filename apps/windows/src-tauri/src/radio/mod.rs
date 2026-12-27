@@ -1,5 +1,6 @@
 // Copyright 2026 ZTransfer Contributors
 // SPDX-License-Identifier: Apache-2.0
+#![allow(dead_code)]
 
 //! Modular Windows radio & direct-link subsystem:
 //! - `radio/mod.rs`: Shared state, GATT framing, connected-peer registry, and debug logging.

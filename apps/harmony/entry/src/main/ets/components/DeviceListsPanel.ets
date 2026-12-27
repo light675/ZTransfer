@@ -1,346 +1,110 @@
 // Copyright 2026 ZTransfer Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-/**
- * Modular 3-list device panel component for HarmonyOS:
- * 1. Connected Devices (deduplicated out of LAN/BLE discovery lists)
- * 2. LAN Devices (with exclusive LAN multi-select mode)
- * 3. BLE Discovered Devices (with exclusive BLE multi-select Option A queue mode)
- */
-
-import { BleDiscoveredPeer, DiscoveredDevice } from '../network/NativeBridge';
-import { ConnectedPeerView } from '../network/DirectLinkManager';
+import { DeviceRow, discoveryHint } from '../model/Presentation';
+import { VisibilityMode } from '../network/NativeBridge';
 
 @Component
 export struct DeviceListsPanel {
-  @Prop connectedPeers: ConnectedPeerView[] = [];
-  @Prop nearbyDevices: DiscoveredDevice[] = [];
-  @Prop blePeers: BleDiscoveredPeer[] = [];
-  @Prop bleDiag: string = '';
-  @Prop bleQueueStatus: string = '';
+  @Prop devices: DeviceRow[] = [];
+  @Prop ready: boolean = false;
+  @Prop visibilityMode: VisibilityMode = 'everyone';
+  @Prop discoveryUnavailable: boolean = false;
+  @Prop busy: boolean = false;
+  @State multi: boolean = false;
+  @State selected: string[] = [];
+  onSend: (peers: DeviceRow[]) => void = () => {};
+  onDisconnect: (peer: DeviceRow) => void = () => {};
 
-  @State multiMode: 'none' | 'lan' | 'ble' = 'none';
-  @State selectedLanIds: string[] = [];
-  @State selectedBleIds: string[] = [];
-
-  onSendConnected: (peer: ConnectedPeerView) => void = () => {};
-  onDisconnectConnected: (peer: ConnectedPeerView) => void = () => {};
-  onSendLan: (dev: DiscoveredDevice) => void = () => {};
-  onSendLanBatch: (devs: DiscoveredDevice[]) => void = () => {};
-  onSendBle: (peer: BleDiscoveredPeer) => void = () => {};
-  onSendBleBatch: (peers: BleDiscoveredPeer[]) => void = () => {};
-
-  private isLanConnected(dev: DiscoveredDevice): boolean {
-    for (let i = 0; i < this.connectedPeers.length; i++) {
-      const c = this.connectedPeers[i];
-      if (dev.trusted_fingerprint && c.peerFingerprint === dev.trusted_fingerprint) {
-        return true;
-      }
-      if (c.host.length > 0 && c.host === dev.host && c.port === dev.port) {
-        return true;
-      }
-      if (c.transport === 'direct_wifi' && dev.host.startsWith('192.168.49.')) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  private isBleConnected(peer: BleDiscoveredPeer): boolean {
-    for (let i = 0; i < this.connectedPeers.length; i++) {
-      const c = this.connectedPeers[i];
-      if (peer.trusted_fingerprint && c.peerFingerprint === peer.trusted_fingerprint) {
-        return true;
-      }
-      if (c.bleAddress.length > 0 && c.bleAddress === peer.ble_address) {
-        return true;
-      }
-      if (
-        c.transport === 'direct_wifi' &&
-        c.nickname.length > 0 &&
-        peer.nickname.length > 0 &&
-        (c.nickname === peer.nickname ||
-          c.nickname.startsWith(peer.nickname) ||
-          peer.nickname.startsWith(c.nickname))
-      ) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  private filteredLanDevices(): DiscoveredDevice[] {
-    return this.nearbyDevices.filter((d: DiscoveredDevice) => !this.isLanConnected(d));
-  }
-
-  private filteredBlePeers(): BleDiscoveredPeer[] {
-    return this.blePeers.filter((p: BleDiscoveredPeer) => !this.isBleConnected(p));
-  }
-
-  private toggleMultiMode(next: 'lan' | 'ble'): void {
-    if (this.multiMode === next) {
-      this.multiMode = 'none';
+  private toggle(key: string): void {
+    if (this.selected.includes(key)) {
+      this.selected = this.selected.filter((value: string) => value !== key);
     } else {
-      this.multiMode = next;
-    }
-    this.selectedLanIds = [];
-    this.selectedBleIds = [];
-  }
-
-  private toggleLanItem(id: string): void {
-    if (this.selectedLanIds.includes(id)) {
-      this.selectedLanIds = this.selectedLanIds.filter((x: string) => x !== id);
-    } else {
-      this.selectedLanIds = [...this.selectedLanIds, id];
+      this.selected = this.selected.concat([key]);
     }
   }
 
-  private toggleBleItem(id: string): void {
-    if (this.selectedBleIds.includes(id)) {
-      this.selectedBleIds = this.selectedBleIds.filter((x: string) => x !== id);
-    } else {
-      this.selectedBleIds = [...this.selectedBleIds, id];
-    }
+  private picked(): DeviceRow[] {
+    return this.devices.filter((peer: DeviceRow) => this.selected.includes(peer.key));
+  }
+
+  @Builder
+  deviceRow(peer: DeviceRow) {
+    Row({ space: 10 }) {
+      if (this.multi && this.devices.length > 1) {
+        Checkbox().select(this.selected.includes(peer.key))
+          .onChange((value: boolean) => {
+            if (value !== this.selected.includes(peer.key)) {
+              this.toggle(peer.key);
+            }
+          })
+          .width(17).height(17).margin(0)
+      }
+      Image($r('app.media.zt_laptop')).width(38).height(38).padding(8)
+        .backgroundColor($r('app.color.accent_surface')).borderRadius(12)
+      Column({ space: 4 }) {
+        Text(peer.nickname).fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text((peer.connected ? '已连接' : '附近设备') + (peer.trusted ? ' · 已信任' :
+          (peer.connected ? ' · 仅本次' : ' · 需要配对')) + (peer.dual ? ' · 双通道' : ''))
+          .maxLines(2)
+          .fontSize(12).fontColor(peer.connected ? $r('app.color.good') : $r('app.color.muted'))
+      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+      if (!this.multi || this.devices.length < 2) {
+        if (peer.connected) {
+          Button('断开').fontSize(13).height(34).padding({ left: 6, right: 6 })
+            .fontColor($r('app.color.muted')).backgroundColor(Color.Transparent)
+            .enabled(!this.busy).onClick(() => this.onDisconnect(peer))
+        }
+        Button('发送').fontSize(14).width(62).height(34)
+          .fontColor(this.ready ? Color.White : $r('app.color.accent'))
+          .backgroundColor(this.ready ? '#2864E6' : $r('app.color.accent_surface'))
+          .enabled(this.ready && !this.busy)
+          .onClick(() => this.onSend([peer]))
+      }
+    }.width('100%').padding({ top: 8, bottom: 8 })
   }
 
   build() {
-    Column({ space: 10 }) {
-      // 1. Connected Devices Section
-      if (this.connectedPeers.length > 0) {
-        Column({ space: 8 }) {
-          Row() {
-            Text(`已连接设备 (${this.connectedPeers.length})`)
-              .fontSize(14)
-              .fontWeight(FontWeight.Medium)
-              .fontColor('#56D364')
-              .layoutWeight(1)
-            Text('已从发现列表移入')
-              .fontSize(11)
-              .fontColor('#8B9BB0')
-          }
-          .width('100%')
-
-          ForEach(this.connectedPeers, (peer: ConnectedPeerView) => {
-            Row({ space: 8 }) {
-              Column({ space: 3 }) {
-                Text(peer.nickname)
-                  .fontSize(15)
-                  .fontWeight(FontWeight.Medium)
-                  .fontColor('#EEF3F8')
-                Text(peer.transport === 'direct_wifi' ? `直连热点 ${peer.ssid}` : '局域网已连接')
-                  .fontSize(11)
-                  .fontColor('#56D364')
-              }
-              .layoutWeight(1)
-              .alignItems(HorizontalAlign.Start)
-
-              Button('发送')
-                .fontSize(12)
-                .backgroundColor('#2EA043')
-                .onClick(() => {
-                  this.onSendConnected(peer);
-                })
-              Button('断开')
-                .fontSize(12)
-                .backgroundColor('#3A1D1F')
-                .fontColor('#FF7B72')
-                .onClick(() => {
-                  this.onDisconnectConnected(peer);
-                })
-            }
-            .width('100%')
-            .padding(10)
-            .borderRadius(10)
-            .backgroundColor('#14261C')
-          }, (peer: ConnectedPeerView) => `${peer.transport}:${peer.peerFingerprint}:${peer.host}`)
-        }
-        .width('100%')
-        .padding(12)
-        .borderRadius(12)
-        .backgroundColor('#161D26')
-      }
-
-      // 2. LAN Devices Section
-      Column({ space: 8 }) {
-        Row({ space: 8 }) {
-          Text('局域网设备')
-            .fontSize(14)
-            .fontWeight(FontWeight.Medium)
-            .fontColor('#EEF3F8')
-            .layoutWeight(1)
-          if (this.multiMode === 'lan' && this.selectedLanIds.length > 0) {
-            Button(`群发 (${this.selectedLanIds.length})`)
-              .fontSize(11)
-              .backgroundColor('#2F81F7')
-              .onClick(() => {
-                const chosen = this.filteredLanDevices().filter((d: DiscoveredDevice) =>
-                  this.selectedLanIds.includes(d.id)
-                );
-                this.multiMode = 'none';
-                this.selectedLanIds = [];
-                if (chosen.length > 0) {
-                  this.onSendLanBatch(chosen);
-                }
-              })
-          }
-          Button(this.multiMode === 'lan' ? '退出多选' : '多选')
-            .fontSize(11)
-            .backgroundColor(this.multiMode === 'lan' ? '#2F81F7' : '#1C2531')
-            .onClick(() => {
-              this.toggleMultiMode('lan');
+    Column({ space: 5 }) {
+      Row() {
+        Text('同网设备').fontSize(17).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
+        Blank()
+        if (this.devices.length > 1) {
+          Button(this.multi ? '取消多选' : '多选')
+            .fontColor($r('app.color.accent')).backgroundColor(Color.Transparent).fontSize(13)
+            .height(30).padding({ left: 10, right: 4 }).onClick(() => {
+              this.multi = !this.multi;
+              this.selected = [];
             })
         }
-        .width('100%')
-
-        if (this.filteredLanDevices().length === 0) {
-          Text('暂无未连接的局域网设备（校园网隔离时请使用下方蓝牙发现列表）')
-            .fontSize(12)
-            .fontColor('#8B9BB0')
-            .width('100%')
-        }
-
-        ForEach(this.filteredLanDevices(), (dev: DiscoveredDevice) => {
-          Row({ space: 10 }) {
-            if (this.multiMode === 'lan') {
-              Text(this.selectedLanIds.includes(dev.id) ? '☑' : '☐')
-                .fontSize(18)
-                .fontColor('#2F81F7')
-            }
-            Column({ space: 3 }) {
-              Text(dev.nickname)
-                .fontSize(15)
-                .fontWeight(FontWeight.Medium)
-                .fontColor('#EEF3F8')
-              Text(dev.trusted ? '局域网 · 已长期信任 · 免输 6 位码' : '局域网 · 需 6 位配对码确认')
-                .fontSize(11)
-                .fontColor(dev.trusted ? '#56D364' : '#79C0FF')
-            }
-            .layoutWeight(1)
-            .alignItems(HorizontalAlign.Start)
-
-            if (this.multiMode !== 'lan') {
-              Button('发送')
-                .fontSize(13)
-                .backgroundColor('#2F81F7')
-                .onClick(() => {
-                  this.onSendLan(dev);
-                })
-            }
-          }
-          .width('100%')
-          .padding(10)
-          .borderRadius(10)
-          .backgroundColor(this.selectedLanIds.includes(dev.id) ? '#1B2D45' : '#1C2531')
-          .onClick(() => {
-            if (this.multiMode === 'lan') {
-              this.toggleLanItem(dev.id);
-            }
-          })
-        }, (dev: DiscoveredDevice) => dev.id)
+      }.width('100%').height(30)
+      if (this.devices.length === 0) {
+        Row({ space: 12 }) {
+          Image($r('app.media.zt_devices')).width(45).height(45).padding(10)
+            .backgroundColor($r('app.color.accent_surface')).borderRadius(14)
+          Column({ space: 4 }) {
+            Text(this.discoveryUnavailable || this.visibilityMode !== 'everyone' ? '没有可用设备' : '正在查找同网设备').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+            Text(discoveryHint(this.visibilityMode, this.discoveryUnavailable))
+              .fontSize(13).lineHeight(19).fontColor($r('app.color.muted'))
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+        }.width('100%').padding({ top: 8, bottom: 8 })
+      } else {
+        ForEach(this.devices, (peer: DeviceRow) => {
+          this.deviceRow(peer)
+        }, (peer: DeviceRow) => peer.key + peer.nickname + peer.host + peer.port.toString() +
+          peer.trusted.toString() + peer.connected.toString() + peer.dual.toString())
       }
-      .width('100%')
-      .padding(12)
-      .borderRadius(12)
-      .backgroundColor('#161D26')
-
-      // 3. BLE Discovered Devices Section
-      Column({ space: 8 }) {
-        Row({ space: 8 }) {
-          Text('蓝牙发现设备')
-            .fontSize(14)
-            .fontWeight(FontWeight.Medium)
-            .fontColor('#D2A8FF')
-            .layoutWeight(1)
-          if (this.multiMode === 'ble' && this.selectedBleIds.length > 0) {
-            Button(`队列群发 (${this.selectedBleIds.length})`)
-              .fontSize(11)
-              .backgroundColor('#8957E5')
-              .onClick(() => {
-                const chosen = this.filteredBlePeers().filter((p: BleDiscoveredPeer) =>
-                  this.selectedBleIds.includes(p.id)
-                );
-                this.multiMode = 'none';
-                this.selectedBleIds = [];
-                if (chosen.length > 0) {
-                  this.onSendBleBatch(chosen);
-                }
-              })
-          }
-          Button(this.multiMode === 'ble' ? '退出多选' : '多选')
-            .fontSize(11)
-            .backgroundColor(this.multiMode === 'ble' ? '#8957E5' : '#1C2531')
-            .onClick(() => {
-              this.toggleMultiMode('ble');
-            })
-        }
-        .width('100%')
-
-        Text(`蓝牙状态：${this.bleDiag}`)
-          .fontSize(11)
-          .fontColor('#8B9BB0')
-          .width('100%')
-
-        if (this.bleQueueStatus.length > 0) {
-          Text(this.bleQueueStatus)
-            .fontSize(12)
-            .fontColor('#D2A8FF')
-            .width('100%')
-            .padding(8)
-            .borderRadius(8)
-            .backgroundColor('#281E3E')
-        }
-
-        if (this.filteredBlePeers().length === 0) {
-          Text('暂未扫描到未连接的蓝牙 ZTransfer 设备（请确保双方均已开启蓝牙）')
-            .fontSize(11)
-            .fontColor('#8B9BB0')
-            .width('100%')
-        }
-
-        ForEach(this.filteredBlePeers(), (peer: BleDiscoveredPeer) => {
-          Row({ space: 10 }) {
-            if (this.multiMode === 'ble') {
-              Text(this.selectedBleIds.includes(peer.id) ? '☑' : '☐')
-                .fontSize(18)
-                .fontColor('#D2A8FF')
-            }
-            Column({ space: 3 }) {
-              Text(peer.nickname)
-                .fontSize(15)
-                .fontWeight(FontWeight.Medium)
-                .fontColor('#EEF3F8')
-              Text(peer.trusted ? '蓝牙临时直连 · 已信任 · 免输码' : '蓝牙临时直连 · 6 位配对码组网')
-                .fontSize(11)
-                .fontColor(peer.trusted ? '#56D364' : '#D2A8FF')
-            }
-            .layoutWeight(1)
-            .alignItems(HorizontalAlign.Start)
-
-            if (this.multiMode !== 'ble') {
-              Button('直连发送')
-                .fontSize(12)
-                .backgroundColor('#8957E5')
-                .onClick(() => {
-                  this.onSendBle(peer);
-                })
-            }
-          }
-          .width('100%')
-          .padding(10)
-          .borderRadius(10)
-          .backgroundColor(this.selectedBleIds.includes(peer.id) ? '#2D214A' : '#1F1D30')
+      if (this.multi && this.devices.length > 1) {
+        Button('发送给 ' + this.picked().length.toString() + ' 台设备')
+          .backgroundColor('#2864E6').fontColor(Color.White).width('100%').height(40)
+          .enabled(this.ready && !this.busy && this.picked().length > 0)
           .onClick(() => {
-            if (this.multiMode === 'ble') {
-              this.toggleBleItem(peer.id);
-            }
+            this.onSend(this.picked());
+            this.selected = [];
+            this.multi = false;
           })
-        }, (peer: BleDiscoveredPeer) => peer.id)
       }
-      .width('100%')
-      .padding(12)
-      .borderRadius(12)
-      .backgroundColor('#161D26')
-    }
-    .width('100%')
+    }.width('100%').padding(16).borderRadius(19).backgroundColor($r('app.color.paper'))
   }
 }

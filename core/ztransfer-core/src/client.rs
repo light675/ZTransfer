@@ -1,9 +1,11 @@
 // Copyright 2026 ZTransfer Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+mod folders;
+mod pull;
+mod upload;
 use crate::compression::{
-    pack_small_file_bundle, scan_transfer_inputs, AdaptiveCompressor, CompressionAlgo,
-    HDR_COMPRESSION, HDR_RAW_LENGTH,
+    scan_transfer_inputs, AdaptiveCompressor, CompressionAlgo, HDR_COMPRESSION, HDR_RAW_LENGTH,
 };
 use crate::crypto::{
     build_mtls_client_config, build_pairing_tls_client_config, issue_transfer_token, now_unix_secs,
@@ -15,28 +17,22 @@ use crate::pake::{
     InitiatorPakeSession, PairFinishRequest, PairFinishResponse, PairPollResponse,
     PairSessionState, PairStartRequest, PairStartResponse, TransferPreview, PAIRING_PIN_TTL_SECS,
 };
-use crate::path_safety::resolve_safe_destination;
 use crate::protocol::{
     BundleAckResponse, CancelRequest, CancelResponse, ChunkAckResponse, ChunkDigest,
     CompletePullRequest, CompletePullResponse, ConflictPolicy, FileManifest, FinalizeRequest,
     FinalizeResponse, HealthResponse, OffersListResponse, ProposeBatchRequest,
     ProposeBatchResponse, ProposeTransferRequest, ProposeTransferResponse, PullOffer,
-    RespondOfferRequest, RespondOfferResponse, TransferDirection, TransferStatus,
+    RespondOfferRequest, RespondOfferResponse, StopRequest, TransferDirection, TransferStatus,
     TransferStatusResponse, DEFAULT_CHUNK_SIZE, HDR_AUTH, HDR_CHUNK_SHA256, HDR_FILE_VERSION,
     HDR_LENGTH, HDR_OFFSET, PROTOCOL_VERSION,
 };
+use crate::qr_pair::{derive_qr_session_secret, ParsedQrPayload, QrPairRequest, QrPairResponse};
 use crate::server::rewrite_batch_rel_path;
-use crate::storage::{
-    atomic_commit_file, build_file_manifest, check_disk_space, compute_file_sha256,
-    open_staging_file, read_chunk_at, sha256_bytes, staging_temp_path, write_all_at,
-};
+use crate::storage::{read_chunk_at, sha256_bytes};
 use crate::store::{PairedPeer, StateStore, TransferRecord};
+use crate::transport::{send_raw_with_tls, Channel, Connections, Exchange};
 use bytes::Bytes;
-use http::{HeaderMap, Method, Request, StatusCode};
-use http_body_util::{BodyExt, Full};
-use hyper::client::conn::http1;
-use hyper_util::rt::TokioIo;
-use rustls_pki_types::ServerName;
+use http::{HeaderMap, Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -45,7 +41,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use uuid::Uuid;
 
@@ -166,12 +161,40 @@ pub async fn initiate_pin_pairing(
         .unwrap()
         .clone()
         .ok_or_else(|| CoreError::Crypto("missing observed server TLS certificate".into()))?;
+    if resp.session_id != pake.session_id || resp.state != PairSessionState::PendingUserPin {
+        return Err(CoreError::AuthInvalidOrExpired("对端配对请求不匹配".into()));
+    }
     if actual_fp != resp.responder_fingerprint {
         return Err(CoreError::AuthInvalidOrExpired(
             "server certificate fingerprint mismatch on pair/start".into(),
         ));
     }
     Ok((pake, resp, actual_fp))
+}
+
+pub(crate) async fn cancel_pin_pairing(
+    addr: SocketAddr,
+    id: &DeviceIdentity,
+    fp: &str,
+    session_id: &str,
+) {
+    let Ok(tls) = build_mtls_client_config(id, fp.into()) else {
+        return;
+    };
+    let path = format!("/api/v1/pair/{session_id}/cancel");
+    let connector = TlsConnector::from(tls);
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        send_raw_with_tls(
+            addr,
+            &connector,
+            Method::POST,
+            &path,
+            HeaderMap::new(),
+            Bytes::new(),
+        ),
+    )
+    .await;
 }
 
 /// Poll responder until user enters the 6-digit PIN (or timeout/reject/lockout),
@@ -193,22 +216,25 @@ pub async fn complete_pin_pairing(
     let pinned_cfg = build_mtls_client_config(identity, expected_responder_fp.to_string())?;
     let connector = TlsConnector::from(pinned_cfg);
 
+    let pairing_connections = Connections::default();
     let poll_ready = loop {
         if Instant::now() > deadline {
             return Err(CoreError::AuthInvalidOrExpired(
                 "等待对端输入 6 位配对码超时".into(),
             ));
         }
-        let (status, _, body) = send_raw_with_tls(
-            server_addr,
-            &connector,
-            Method::POST,
-            &poll_path,
-            HeaderMap::new(),
-            Bytes::new(),
-        )
-        .await?;
+        let (status, _, body) = pairing_connections
+            .request(
+                server_addr,
+                &connector,
+                Exchange::new(Method::POST, &poll_path, HeaderMap::new(), Bytes::new()),
+            )
+            .await?;
         let poll: PairPollResponse = parse_json_or_err(status, &body)?;
+        if poll.session_id != pake.session_id || poll.responder_fingerprint != expected_responder_fp
+        {
+            return Err(CoreError::AuthInvalidOrExpired("配对会话不匹配".into()));
+        }
         match poll.state {
             PairSessionState::PinSubmitted => break poll,
             PairSessionState::PendingUserPin => {
@@ -252,18 +278,27 @@ pub async fn complete_pin_pairing(
         Method::POST,
         &finish_path,
         json_headers(),
-        Bytes::from(serde_json::to_vec(&PairFinishRequest { confirm_a_hex })?),
+        Bytes::from(serde_json::to_vec(&PairFinishRequest {
+            confirm_a_hex,
+            trust_long_term,
+        })?),
     )
     .await?;
     let fin: PairFinishResponse = parse_json_or_err(status, &body)?;
+    if fin.session_id != session_id || fin.state != PairSessionState::Completed {
+        return Err(CoreError::AuthInvalidOrExpired(
+            "未收到对应的配对确认".into(),
+        ));
+    }
+    let trusted = trust_long_term && fin.trusted_by_responder;
 
     store.upsert_paired_peer(&PairedPeer {
         peer_fingerprint: expected_responder_fp.to_string(),
-        display_name: poll_ready.responder_nickname.clone(),
+        display_name: crate::discovery::device_name(&poll_ready.responder_nickname),
         session_id: session_id.clone(),
         session_secret,
         paired_at: now_unix_secs(),
-        trusted: trust_long_term,
+        trusted,
         auto_accept: false,
         default_save_dir: None,
     })?;
@@ -279,21 +314,116 @@ pub async fn complete_pin_pairing(
         CompletedInitiatorPairing {
             session_id,
             peer_fingerprint: expected_responder_fp.to_string(),
-            peer_nickname: poll_ready.responder_nickname,
+            peer_nickname: crate::discovery::device_name(&poll_ready.responder_nickname),
             session_secret,
-            trusted_by_responder: fin.trusted_by_responder,
+            trusted_by_responder: trusted,
         },
     ))
 }
 
+/// Authenticate directly against a receiver using a scanned out-of-band QR payload.
+/// Pins the receiver's TLS 1.3 certificate fingerprint BEFORE sending the one-time token.
+/// Race the advertised LAN endpoints with a bounded timeout and send the token only to the pinned winner.
+pub async fn pair_via_qr(
+    parsed: &ParsedQrPayload,
+    identity: &DeviceIdentity,
+    nickname: &str,
+    store: &StateStore,
+    trust_long_term: bool,
+) -> Result<(String, u16, QrPairResponse)> {
+    let now = now_unix_secs();
+    if now >= parsed.expires_at_unix {
+        return Err(CoreError::AuthInvalidOrExpired(
+            "二维码已过期，请在电脑端刷新二维码".into(),
+        ));
+    }
+    let token_bytes = hex::decode(&parsed.token_hex)
+        .map_err(|_| CoreError::AuthInvalidOrExpired("二维码令牌格式无效".into()))?;
+    if token_bytes.len() != 32 {
+        return Err(CoreError::AuthInvalidOrExpired("二维码令牌长度无效".into()));
+    }
+
+    let pinned_cfg = build_mtls_client_config(identity, parsed.responder_fingerprint.clone())?;
+    let connector = TlsConnector::from(pinned_cfg);
+    let req_bytes = Bytes::from(serde_json::to_vec(&QrPairRequest {
+        token_hex: parsed.token_hex.clone(),
+        initiator_nickname: nickname.to_string(),
+        trust_long_term,
+    })?);
+
+    // Race *pinned mTLS handshakes*, not unauthenticated TCP probes. Only
+    // the verified winner receives the one-use token, and only once.
+    let mut failures = crate::transport::DialFailures::default();
+    let mut attempts = tokio::task::JoinSet::new();
+    for host in &parsed.addrs {
+        if let Ok(addr) = format!("{host}:{}", parsed.port).parse::<SocketAddr>() {
+            let tls = connector.clone();
+            attempts.spawn(async move { Channel::dial(addr, &tls).await.map(|c| (addr, c)) });
+        }
+    }
+    let (addr, mut channel) = loop {
+        match attempts.join_next().await {
+            Some(Ok(Ok(winner))) => break winner,
+            Some(Ok(Err((cause, _)))) => failures.record(cause),
+            Some(Err(_)) => continue,
+            None => return Err(failures.explain(&parsed.addrs)),
+        }
+    };
+    attempts.abort_all();
+    let (status, _, body) = channel
+        .exchange(Exchange::new(
+            Method::POST,
+            "/api/v1/pair/qr",
+            json_headers(),
+            req_bytes,
+        ))
+        .await?;
+    let resp: QrPairResponse = parse_json_or_err(status, &body)?;
+    if resp.responder_fingerprint != parsed.responder_fingerprint {
+        return Err(CoreError::AuthInvalidOrExpired(
+            "对端证书指纹与二维码不匹配".into(),
+        ));
+    }
+    let session_secret = derive_qr_session_secret(
+        &token_bytes,
+        &identity.fingerprint,
+        &parsed.responder_fingerprint,
+    );
+    store.upsert_paired_peer(&PairedPeer {
+        peer_fingerprint: parsed.responder_fingerprint.clone(),
+        display_name: crate::discovery::device_name(&resp.responder_nickname),
+        session_id: resp.session_id.clone(),
+        session_secret,
+        paired_at: now_unix_secs(),
+        trusted: trust_long_term && resp.trusted_by_responder,
+        auto_accept: false,
+        default_save_dir: None,
+    })?;
+    Ok((addr.ip().to_string(), parsed.port, resp))
+}
+
+/// Local display signals. The public progress callback reports logical bytes.
+/// A file counts only after its final receipt or a verified reuse.
+pub(crate) enum Activity {
+    Phase(&'static str),
+    Reused(u64),
+    Payload(u64),
+    Confirmed { files: u64, bytes: u64 },
+}
+type ActivityListener = Arc<dyn Fn(Activity) + Send + Sync>;
+
 /// HTTPS/mTLS client for ZTransfer (`ztransfer/1` + v0.2 extensions).
 #[derive(Clone)]
 pub struct ZTransferClient {
-    server_addr: SocketAddr,
+    pub(crate) server_addr: SocketAddr,
     identity: DeviceIdentity,
     server_fingerprint: String,
     session_secret: [u8; 32],
     tls_connector: TlsConnector,
+    pub(crate) channels: Connections,
+    single_stream: bool,
+    resume_hint: u64,
+    activity: Option<ActivityListener>,
 }
 
 impl ZTransferClient {
@@ -310,12 +440,58 @@ impl ZTransferClient {
             server_fingerprint,
             session_secret,
             tls_connector: TlsConnector::from(tls_cfg),
+            channels: Connections::default(),
+            single_stream: false,
+            resume_hint: 0,
+            activity: None,
         })
+    }
+
+    /// Limit data requests to one at a time on constrained networks.
+    pub fn with_single_stream(mut self, enabled: bool) -> Self {
+        self.single_stream = enabled;
+        self
+    }
+    /// Local progress is advisory. The receiver alone determines reuse.
+    pub(crate) fn expect_resume(&mut self, bytes: u64) {
+        self.resume_hint = bytes;
+    }
+
+    pub(crate) fn observe(&mut self, cb: impl Fn(Activity) + Send + Sync + 'static) {
+        self.activity = Some(Arc::new(cb));
+    }
+
+    fn report(&self, activity: Activity) {
+        if let Some(ref cb) = self.activity {
+            cb(activity);
+        }
+    }
+
+    async fn propose(
+        &self,
+        path: &str,
+        headers: HeaderMap,
+        body: Bytes,
+        needs_consent: bool,
+    ) -> Result<(StatusCode, HeaderMap, Bytes)> {
+        if needs_consent {
+            self.report(Activity::Phase(if self.resume_hint > 0 {
+                "checking_resume"
+            } else {
+                "awaiting_accept"
+            }));
+        }
+        let reply = self.send_raw(Method::POST, path, headers, body).await;
+        if needs_consent {
+            self.report(Activity::Phase("in_progress"));
+        }
+        reply
     }
 
     pub fn with_server_addr(&self, new_addr: SocketAddr) -> Self {
         let mut cloned = self.clone();
         cloned.server_addr = new_addr;
+        cloned.channels = Connections::default();
         cloned
     }
 
@@ -364,11 +540,54 @@ impl ZTransferClient {
         transfer_id: &str,
         discard_partial: bool,
     ) -> Result<CancelResponse> {
+        self.notify_stop(transfer_id, false, discard_partial).await
+    }
+
+    pub(crate) async fn notify_stop(
+        &self,
+        transfer_id: &str,
+        batch: bool,
+        discard_partial: bool,
+    ) -> Result<CancelResponse> {
+        self.send_stop(
+            transfer_id,
+            batch,
+            StopRequest {
+                cancel: CancelRequest { discard_partial },
+                source_changed: false,
+            },
+        )
+        .await
+    }
+
+    async fn notify_failure(&self, id: &str, batch: bool, error: &CoreError) {
+        let source_changed = match error {
+            CoreError::SourceFileChanged(_) => true,
+            CoreError::Cancelled => false,
+            _ => return,
+        };
+        let body = StopRequest {
+            cancel: CancelRequest {
+                discard_partial: false,
+            },
+            source_changed,
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(1), self.send_stop(id, batch, body)).await;
+    }
+
+    async fn send_stop(
+        &self,
+        transfer_id: &str,
+        batch: bool,
+        body: StopRequest,
+    ) -> Result<CancelResponse> {
+        crate::batch::validate_id(transfer_id)?;
         let token = self.make_auth_token(transfer_id, TransferDirection::Upload, 300);
         let mut headers = json_headers();
         headers.insert(HDR_AUTH, token.parse().expect("valid ascii token"));
-        let payload = serde_json::to_vec(&CancelRequest { discard_partial })?;
-        let path = format!("/api/v1/transfers/{transfer_id}/cancel");
+        let payload = serde_json::to_vec(&body)?;
+        let resource = if batch { "batches" } else { "transfers" };
+        let path = format!("/api/v1/{resource}/{transfer_id}/cancel");
         let (status, _, body) = self
             .send_raw(Method::POST, &path, headers, Bytes::from(payload))
             .await?;
@@ -434,769 +653,6 @@ impl ZTransferClient {
         parse_json_or_err(status, &body)
     }
 
-    /// Execute a full or resumed Upload (Client -> Server) with 3-tier adaptive Zstd compression,
-    /// source-version verification, chunk-level SHA-256, retry backoff, and lost-receipt recovery.
-    pub async fn upload_file(&self, opts: UploadOptions) -> Result<TransferSummary> {
-        let started = Instant::now();
-        let src_path = opts.source_path.clone();
-        let rel_path = opts.relative_path.clone();
-        let chunk_size = opts.chunk_size;
-
-        let manifest = tokio::task::spawn_blocking(move || {
-            build_file_manifest(&src_path, &rel_path, chunk_size)
-        })
-        .await
-        .map_err(|e| CoreError::Transport(format!("manifest build failed: {e}")))??;
-
-        let src_for_hash = opts.source_path.clone();
-        let (full_size, full_sha256) =
-            tokio::task::spawn_blocking(move || compute_file_sha256(&src_for_hash))
-                .await
-                .map_err(|e| CoreError::Transport(format!("full hash failed: {e}")))??;
-        if full_size != manifest.size_bytes {
-            return Err(CoreError::SourceFileChanged(
-                "source file size changed while computing digest".into(),
-            ));
-        }
-
-        let auth_token = opts.override_auth_token.clone().unwrap_or_else(|| {
-            self.make_auth_token(
-                &opts.transfer_id,
-                TransferDirection::Upload,
-                opts.token_ttl_secs,
-            )
-        });
-
-        let propose_req = ProposeTransferRequest {
-            protocol_version: PROTOCOL_VERSION,
-            transfer_id: opts.transfer_id.clone(),
-            direction: TransferDirection::Upload,
-            manifest: manifest.clone(),
-            conflict_policy: opts.conflict_policy,
-        };
-        let mut headers = json_headers();
-        headers.insert(
-            HDR_AUTH,
-            auth_token
-                .parse()
-                .map_err(|_| CoreError::AuthInvalidOrExpired("invalid token header".into()))?,
-        );
-
-        let (status, _, body) = self
-            .send_raw(
-                Method::POST,
-                "/api/v1/transfers/propose",
-                headers,
-                Bytes::from(serde_json::to_vec(&propose_req)?),
-            )
-            .await?;
-        let propose_resp: ProposeTransferResponse = parse_json_or_err(status, &body)?;
-
-        if !propose_resp.accepted {
-            return Err(CoreError::TransferRejected(
-                propose_resp
-                    .reason
-                    .unwrap_or_else(|| "receiver declined transfer".into()),
-            ));
-        }
-
-        if propose_resp.status == TransferStatus::Completed {
-            let final_sha = propose_resp.final_sha256.unwrap_or_default();
-            if final_sha != full_sha256 {
-                return Err(CoreError::TempFileCorrupted(
-                    "server completed transfer digest mismatch".into(),
-                ));
-            }
-            return Ok(TransferSummary {
-                transfer_id: opts.transfer_id,
-                direction: TransferDirection::Upload,
-                final_sha256: final_sha,
-                final_path: propose_resp.final_path.unwrap_or_default(),
-                total_bytes: manifest.size_bytes,
-                chunks_transferred: 0,
-                chunks_skipped_committed: manifest.total_chunks,
-                already_completed: true,
-                elapsed_ms: started.elapsed().as_millis(),
-                compression_saved_bytes: 0,
-            });
-        }
-
-        verify_sample_chunks_against_source(
-            &opts.source_path,
-            &manifest,
-            &propose_resp.committed_sample_hashes,
-        )
-        .await?;
-
-        let committed_set: HashSet<u64> = propose_resp.committed_chunks.into_iter().collect();
-        let skipped = committed_set.len() as u64;
-
-        let plan: Vec<u64> = match opts.custom_chunk_order {
-            Some(order) => order,
-            None => (0..manifest.total_chunks)
-                .filter(|idx| !committed_set.contains(idx))
-                .collect(),
-        };
-
-        let mut compressor = AdaptiveCompressor::for_path(&opts.relative_path);
-        let mut chunks_transferred: u64 = 0;
-        let mut session_bytes: u64 = 0;
-        let mut observed_net_bps: Option<f64> = None;
-
-        for chunk_index in plan {
-            if opts.cancel_flag.load(Ordering::SeqCst) {
-                let _ = self.cancel_upload(&opts.transfer_id, false).await;
-                return Err(CoreError::Cancelled);
-            }
-
-            let check_path = opts.source_path.clone();
-            let check_rel = opts.relative_path.clone();
-            let c_size = manifest.chunk_size;
-            let live_manifest = tokio::task::spawn_blocking(move || {
-                build_file_manifest(&check_path, &check_rel, c_size)
-            })
-            .await
-            .map_err(|e| CoreError::Transport(format!("live manifest check failed: {e}")))??;
-            if live_manifest.file_version_hash != manifest.file_version_hash {
-                return Err(CoreError::SourceFileChanged(
-                    "source file modified during upload".into(),
-                ));
-            }
-
-            let (offset, len) = manifest.chunk_bounds(chunk_index)?;
-            let src_for_chunk = opts.source_path.clone();
-            let raw_data = tokio::task::spawn_blocking(move || {
-                read_chunk_at(&src_for_chunk, offset, len as usize)
-            })
-            .await
-            .map_err(|e| CoreError::Transport(format!("chunk read task failed: {e}")))??;
-            let chunk_sha = sha256_bytes(&raw_data);
-
-            // Adaptive Zstd compression on blocking thread so UI/async executor never stalls.
-            let mut comp_clone = compressor.clone();
-            let net_hint = observed_net_bps;
-            let (updated_comp, encoded) = tokio::task::spawn_blocking(move || {
-                let enc = comp_clone.encode(&raw_data, net_hint);
-                (comp_clone, enc)
-            })
-            .await
-            .map_err(|e| CoreError::Transport(format!("compression task failed: {e}")))?;
-            compressor = updated_comp;
-
-            let wire_len = encoded.wire_bytes.len() as u32;
-            let wire_payload = Bytes::from(encoded.wire_bytes);
-
-            let send_started = Instant::now();
-            let mut attempt = 0u32;
-            let ack = loop {
-                let token = opts.override_auth_token.clone().unwrap_or_else(|| {
-                    self.make_auth_token(
-                        &opts.transfer_id,
-                        TransferDirection::Upload,
-                        opts.token_ttl_secs,
-                    )
-                });
-                match self
-                    .put_chunk_encoded(
-                        &opts.transfer_id,
-                        chunk_index,
-                        offset,
-                        wire_len,
-                        len,
-                        encoded.algo,
-                        &chunk_sha,
-                        &manifest.file_version_hash,
-                        &token,
-                        wire_payload.clone(),
-                    )
-                    .await
-                {
-                    Ok(ack) => break ack,
-                    Err(err) if is_retryable(&err) && attempt < opts.max_retries => {
-                        attempt += 1;
-                        let delay_ms = 50u64.saturating_mul(1u64 << attempt.min(5));
-                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                    }
-                    Err(err) => return Err(err),
-                }
-            };
-            let send_secs = send_started.elapsed().as_secs_f64().max(1e-4);
-            observed_net_bps = Some(f64::from(wire_len) / send_secs);
-
-            chunks_transferred += 1;
-            session_bytes += u64::from(len);
-
-            if let Some(cb) = &opts.progress_cb {
-                let elapsed = started.elapsed().as_secs_f64().max(0.001);
-                let bps = session_bytes as f64 / elapsed;
-                let remaining = manifest.size_bytes.saturating_sub(ack.committed_bytes);
-                let eta = if bps > 1.0 {
-                    Some(remaining as f64 / bps)
-                } else {
-                    None
-                };
-                cb(TransferProgress {
-                    transfer_id: opts.transfer_id.clone(),
-                    committed_bytes: ack.committed_bytes,
-                    total_bytes: manifest.size_bytes,
-                    bytes_per_sec: bps,
-                    eta_seconds: eta,
-                });
-            }
-        }
-
-        let token = opts.override_auth_token.clone().unwrap_or_else(|| {
-            self.make_auth_token(
-                &opts.transfer_id,
-                TransferDirection::Upload,
-                opts.token_ttl_secs,
-            )
-        });
-        let mut fin_headers = json_headers();
-        fin_headers.insert(HDR_AUTH, token.parse().unwrap());
-        let fin_req = FinalizeRequest {
-            expected_size_bytes: manifest.size_bytes,
-            expected_file_sha256: full_sha256.clone(),
-        };
-        let fin_path = format!("/api/v1/transfers/{}/finalize", opts.transfer_id);
-
-        let fin_resp: FinalizeResponse = match self
-            .send_raw(
-                Method::POST,
-                &fin_path,
-                fin_headers,
-                Bytes::from(serde_json::to_vec(&fin_req)?),
-            )
-            .await
-        {
-            Ok((status, _, body)) => parse_json_or_err(status, &body)?,
-            Err(err) => {
-                if let Ok(st) = self.get_status(&opts.transfer_id).await {
-                    if st.status == TransferStatus::Completed {
-                        let final_sha = st.final_sha256.unwrap_or_default();
-                        if final_sha != full_sha256 {
-                            return Err(CoreError::TempFileCorrupted(
-                                "recovered completion digest mismatch".into(),
-                            ));
-                        }
-                        FinalizeResponse {
-                            transfer_id: opts.transfer_id.clone(),
-                            status: TransferStatus::Completed,
-                            final_sha256: final_sha,
-                            final_path: st.final_path.unwrap_or_default(),
-                            already_completed: true,
-                        }
-                    } else {
-                        return Err(err);
-                    }
-                } else {
-                    return Err(err);
-                }
-            }
-        };
-
-        Ok(TransferSummary {
-            transfer_id: opts.transfer_id,
-            direction: TransferDirection::Upload,
-            final_sha256: fin_resp.final_sha256,
-            final_path: fin_resp.final_path,
-            total_bytes: manifest.size_bytes,
-            chunks_transferred,
-            chunks_skipped_committed: skipped,
-            already_completed: fin_resp.already_completed,
-            elapsed_ms: started.elapsed().as_millis(),
-            compression_saved_bytes: compressor.saved_bytes(),
-        })
-    }
-
-    /// Upload a mixed set of files and/or folders, preserving directory trees & empty folders,
-    /// batching small files (< 1 MiB) with adaptive Zstd compression, and chunking large files.
-    pub async fn upload_paths(
-        &self,
-        batch_id: String,
-        inputs: &[PathBuf],
-        chunk_size: u32,
-        conflict_policy: ConflictPolicy,
-        cancel_flag: Arc<AtomicBool>,
-        progress_cb: Option<Arc<dyn Fn(TransferProgress) + Send + Sync>>,
-    ) -> Result<BatchUploadSummary> {
-        let started = Instant::now();
-        let inputs_owned = inputs.to_vec();
-        let scanned = tokio::task::spawn_blocking(move || scan_transfer_inputs(&inputs_owned))
-            .await
-            .map_err(|e| CoreError::Transport(format!("folder scan failed: {e}")))??;
-
-        let token = self.make_auth_token(&batch_id, TransferDirection::Upload, 3600);
-        let mut prop_headers = json_headers();
-        prop_headers.insert(HDR_AUTH, token.parse().unwrap());
-        let prop_req = ProposeBatchRequest {
-            protocol_version: PROTOCOL_VERSION,
-            batch_id: batch_id.clone(),
-            top_level_folder: scanned.top_level_folder.clone(),
-            empty_dirs: scanned.empty_dirs.clone(),
-            total_files: scanned.total_files,
-            total_bytes: scanned.total_bytes,
-            total_bundles: scanned.small_file_bundles.len() as u64,
-            conflict_policy,
-        };
-        let (status, _, body) = self
-            .send_raw(
-                Method::POST,
-                "/api/v1/batches/propose",
-                prop_headers,
-                Bytes::from(serde_json::to_vec(&prop_req)?),
-            )
-            .await?;
-        let prop_resp: ProposeBatchResponse = parse_json_or_err(status, &body)?;
-        if !prop_resp.accepted {
-            return Err(CoreError::TransferRejected(
-                prop_resp
-                    .reason
-                    .unwrap_or_else(|| "receiver declined folder transfer".into()),
-            ));
-        }
-
-        let committed_bundles: HashSet<u64> = prop_resp.committed_bundles.into_iter().collect();
-        let mut total_saved_bytes: u64 = 0;
-        let mut committed_total_bytes: u64 = 0;
-        let mut small_bundles_sent: usize = 0;
-
-        // 1) Stream all Tier-3 small-file bundles with adaptive Zstd compression.
-        for (idx, bundle_files) in scanned.small_file_bundles.iter().enumerate() {
-            if cancel_flag.load(Ordering::SeqCst) {
-                return Err(CoreError::Cancelled);
-            }
-            let bundle_idx = idx as u64;
-            let bundle_raw_sum: u64 = bundle_files.iter().map(|f| f.size_bytes).sum();
-            if committed_bundles.contains(&bundle_idx) {
-                committed_total_bytes += bundle_raw_sum;
-                continue;
-            }
-            let files_clone = bundle_files.clone();
-            let (raw_sha, encoded, saved) = tokio::task::spawn_blocking(move || -> Result<_> {
-                let raw = pack_small_file_bundle(&files_clone)?;
-                let sha = sha256_bytes(&raw);
-                let mut comp = AdaptiveCompressor::for_bundle();
-                let enc = comp.encode(&raw, None);
-                let saved = comp.saved_bytes();
-                Ok((sha, enc, saved))
-            })
-            .await
-            .map_err(|e| CoreError::Transport(format!("bundle pack task failed: {e}")))??;
-
-            let mut hdrs = HeaderMap::new();
-            let tok = self.make_auth_token(&batch_id, TransferDirection::Upload, 600);
-            hdrs.insert(HDR_AUTH, tok.parse().unwrap());
-            hdrs.insert(HDR_RAW_LENGTH, encoded.raw_len.to_string().parse().unwrap());
-            hdrs.insert(HDR_COMPRESSION, encoded.algo.as_str().parse().unwrap());
-            hdrs.insert(HDR_CHUNK_SHA256, raw_sha.parse().unwrap());
-
-            let path = format!("/api/v1/batches/{batch_id}/bundles/{bundle_idx}");
-            let (st, _, b) = self
-                .send_raw(Method::PUT, &path, hdrs, Bytes::from(encoded.wire_bytes))
-                .await?;
-            let _ack: BundleAckResponse = parse_json_or_err(st, &b)?;
-
-            small_bundles_sent += 1;
-            total_saved_bytes += saved;
-            committed_total_bytes += bundle_raw_sum;
-
-            if let Some(cb) = &progress_cb {
-                let elapsed = started.elapsed().as_secs_f64().max(0.001);
-                let bps = committed_total_bytes as f64 / elapsed;
-                let rem = scanned.total_bytes.saturating_sub(committed_total_bytes);
-                cb(TransferProgress {
-                    transfer_id: batch_id.clone(),
-                    committed_bytes: committed_total_bytes,
-                    total_bytes: scanned.total_bytes,
-                    bytes_per_sec: bps,
-                    eta_seconds: if bps > 1.0 {
-                        Some(rem as f64 / bps)
-                    } else {
-                        None
-                    },
-                });
-            }
-        }
-
-        // 2) Upload every large file (>= 1 MiB) independently with 8 MiB chunking & resume.
-        let mut large_files_sent: usize = 0;
-        let eff_chunk = if chunk_size == 0 {
-            DEFAULT_CHUNK_SIZE
-        } else {
-            chunk_size
-        };
-        for (i, lf) in scanned.large_files.iter().enumerate() {
-            let mapped_rel = rewrite_batch_rel_path(
-                &lf.relative_path,
-                scanned.top_level_folder.as_deref(),
-                prop_resp.resolved_root_folder.as_deref(),
-            );
-            let file_tid = format!("{batch_id}-f{i}");
-            let summary = self
-                .upload_file(UploadOptions {
-                    transfer_id: file_tid,
-                    source_path: lf.source_path.clone(),
-                    relative_path: mapped_rel,
-                    chunk_size: eff_chunk,
-                    conflict_policy,
-                    token_ttl_secs: 600,
-                    max_retries: 3,
-                    cancel_flag: cancel_flag.clone(),
-                    custom_chunk_order: None,
-                    override_auth_token: None,
-                    progress_cb: progress_cb.clone(),
-                })
-                .await?;
-            total_saved_bytes += summary.compression_saved_bytes;
-            large_files_sent += 1;
-        }
-
-        Ok(BatchUploadSummary {
-            batch_id,
-            resolved_root_folder: prop_resp.resolved_root_folder,
-            empty_dirs_created: prop_resp.empty_dirs_created,
-            small_bundles_sent,
-            large_files_sent,
-            total_files: scanned.total_files,
-            total_bytes: scanned.total_bytes,
-            compression_saved_bytes: total_saved_bytes,
-            elapsed_ms: started.elapsed().as_millis(),
-        })
-    }
-
-    pub async fn list_offers(&self) -> Result<Vec<PullOffer>> {
-        let (status, _, body) = self
-            .send_raw(
-                Method::GET,
-                "/api/v1/offers",
-                HeaderMap::new(),
-                Bytes::new(),
-            )
-            .await?;
-        let list: OffersListResponse = parse_json_or_err(status, &body)?;
-        Ok(list.offers)
-    }
-
-    pub async fn respond_offer(
-        &self,
-        transfer_id: &str,
-        accepted: bool,
-        reason: Option<String>,
-    ) -> Result<RespondOfferResponse> {
-        let token = self.make_auth_token(transfer_id, TransferDirection::Pull, 300);
-        let mut headers = json_headers();
-        headers.insert(HDR_AUTH, token.parse().unwrap());
-        let path = format!("/api/v1/offers/{transfer_id}/respond");
-        let (status, _, body) = self
-            .send_raw(
-                Method::POST,
-                &path,
-                headers,
-                Bytes::from(serde_json::to_vec(&RespondOfferRequest {
-                    accepted,
-                    reason,
-                })?),
-            )
-            .await?;
-        parse_json_or_err(status, &body)
-    }
-
-    pub async fn pull_file(
-        &self,
-        local_store: &StateStore,
-        opts: PullOptions,
-    ) -> Result<TransferSummary> {
-        let started = Instant::now();
-        let offers = self.list_offers().await?;
-        let offer = offers
-            .into_iter()
-            .find(|o| o.transfer_id == opts.transfer_id)
-            .ok_or_else(|| CoreError::TransferNotFound(opts.transfer_id.clone()))?;
-        offer.manifest.validate()?;
-
-        let record = match local_store.get_transfer(&opts.transfer_id)? {
-            Some(existing) => {
-                if existing.status == TransferStatus::Completed {
-                    let final_sha = existing.final_sha256.unwrap_or_default();
-                    let _ = self
-                        .send_pull_complete(
-                            &opts.transfer_id,
-                            &final_sha,
-                            existing.manifest.size_bytes,
-                        )
-                        .await;
-                    return Ok(TransferSummary {
-                        transfer_id: opts.transfer_id,
-                        direction: TransferDirection::Pull,
-                        final_sha256: final_sha,
-                        final_path: existing.final_path.unwrap_or_default(),
-                        total_bytes: existing.manifest.size_bytes,
-                        chunks_transferred: 0,
-                        chunks_skipped_committed: existing.manifest.total_chunks,
-                        already_completed: true,
-                        elapsed_ms: started.elapsed().as_millis(),
-                        compression_saved_bytes: 0,
-                    });
-                }
-                if existing.manifest.file_version_hash != offer.manifest.file_version_hash {
-                    local_store.update_status(
-                        &opts.transfer_id,
-                        TransferStatus::SourceChanged,
-                        Some("offered source file changed on pull resume"),
-                    )?;
-                    return Err(CoreError::SourceFileChanged(
-                        "offered source file version changed on resume".into(),
-                    ));
-                }
-                existing
-            }
-            None => {
-                opts.fault_injector
-                    .trigger(FaultPoint::SimulatedDiskFull, None)?;
-                check_disk_space(&opts.receive_dir, offer.manifest.size_bytes)?;
-                let temp_path = staging_temp_path(&opts.receive_dir, &opts.transfer_id)?;
-                let _ = open_staging_file(&temp_path)?;
-                let rec = TransferRecord {
-                    transfer_id: opts.transfer_id.clone(),
-                    direction: TransferDirection::Pull,
-                    peer_fingerprint: self.server_fingerprint.clone(),
-                    manifest: offer.manifest.clone(),
-                    conflict_policy: opts.conflict_policy,
-                    status: TransferStatus::InProgress,
-                    committed_bytes: 0,
-                    temp_path: temp_path.to_string_lossy().to_string(),
-                    candidate_final_path: None,
-                    final_path: None,
-                    final_sha256: None,
-                    last_error: None,
-                };
-                local_store.create_transfer(&rec)?;
-                rec
-            }
-        };
-
-        let _ = self.respond_offer(&opts.transfer_id, true, None).await?;
-
-        let committed_set: HashSet<u64> = local_store
-            .get_committed_chunks(&opts.transfer_id)?
-            .into_iter()
-            .collect();
-        let skipped = committed_set.len() as u64;
-        let missing: Vec<u64> = (0..offer.manifest.total_chunks)
-            .filter(|idx| !committed_set.contains(idx))
-            .collect();
-
-        let mut chunks_transferred: u64 = 0;
-        let mut session_bytes: u64 = 0;
-        let temp_path = PathBuf::from(&record.temp_path);
-
-        for chunk_index in missing {
-            if opts.cancel_flag.load(Ordering::SeqCst) {
-                local_store.update_status(
-                    &opts.transfer_id,
-                    TransferStatus::PausedCancelled,
-                    Some("cancelled by receiver"),
-                )?;
-                return Err(CoreError::Cancelled);
-            }
-
-            let (expected_offset, expected_len) = offer.manifest.chunk_bounds(chunk_index)?;
-            let mut attempt = 0u32;
-            let (resp_headers, chunk_bytes) = loop {
-                let token = self.make_auth_token(
-                    &opts.transfer_id,
-                    TransferDirection::Pull,
-                    opts.token_ttl_secs,
-                );
-                let mut headers = HeaderMap::new();
-                headers.insert(HDR_AUTH, token.parse().unwrap());
-                let path = format!("/api/v1/offers/{}/chunks/{chunk_index}", opts.transfer_id);
-                match self
-                    .send_raw(Method::GET, &path, headers, Bytes::new())
-                    .await
-                {
-                    Ok((StatusCode::OK, h, b)) => break (h, b),
-                    Ok((st, _, b)) => {
-                        let api_err: ApiError = serde_json::from_slice(&b).unwrap_or_else(|_| {
-                            ApiError::new(
-                                crate::error::ErrorCode::InternalError,
-                                format!("HTTP {st}"),
-                                false,
-                            )
-                        });
-                        let core_err = CoreError::from_api_error(api_err);
-                        if is_retryable(&core_err) && attempt < opts.max_retries {
-                            attempt += 1;
-                            tokio::time::sleep(Duration::from_millis(50 << attempt.min(5))).await;
-                        } else {
-                            return Err(core_err);
-                        }
-                    }
-                    Err(err) if is_retryable(&err) && attempt < opts.max_retries => {
-                        attempt += 1;
-                        tokio::time::sleep(Duration::from_millis(50 << attempt.min(5))).await;
-                    }
-                    Err(err) => return Err(err),
-                }
-            };
-
-            let hdr_sha = resp_headers
-                .get(HDR_CHUNK_SHA256)
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| CoreError::ChecksumMismatch("missing chunk sha header".into()))?
-                .to_string();
-            let hdr_ver = resp_headers
-                .get(HDR_FILE_VERSION)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            if hdr_ver != offer.manifest.file_version_hash {
-                return Err(CoreError::SourceFileChanged(
-                    "pull chunk file version mismatch".into(),
-                ));
-            }
-            if chunk_bytes.len() != expected_len as usize {
-                return Err(CoreError::InvalidChunkBounds(format!(
-                    "pull chunk length {} != expected {}",
-                    chunk_bytes.len(),
-                    expected_len
-                )));
-            }
-            let actual_sha = sha256_bytes(&chunk_bytes);
-            if actual_sha != hdr_sha {
-                return Err(CoreError::ChecksumMismatch(format!(
-                    "pull chunk {chunk_index} sha mismatch"
-                )));
-            }
-
-            opts.fault_injector
-                .trigger(FaultPoint::BeforeTempWrite, Some(chunk_index))?;
-            let tp = temp_path.clone();
-            let fi = opts.fault_injector.clone();
-            let bytes_clone = chunk_bytes.clone();
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                let f = open_staging_file(&tp)?;
-                write_all_at(&f, expected_offset, &bytes_clone)?;
-                fi.trigger(FaultPoint::AfterTempWriteBeforeFsync, Some(chunk_index))?;
-                f.sync_data()?;
-                fi.trigger(FaultPoint::AfterFsyncBeforeDbCommit, Some(chunk_index))?;
-                Ok(())
-            })
-            .await
-            .map_err(|e| CoreError::Transport(format!("pull write task failed: {e}")))??;
-
-            let (_, committed_bytes) = local_store.record_committed_chunk(
-                &opts.transfer_id,
-                chunk_index,
-                expected_offset,
-                expected_len,
-                &actual_sha,
-            )?;
-
-            opts.fault_injector
-                .trigger(FaultPoint::AfterDbCommitBeforeAck, Some(chunk_index))?;
-
-            chunks_transferred += 1;
-            session_bytes += u64::from(expected_len);
-
-            if let Some(cb) = &opts.progress_cb {
-                let elapsed = started.elapsed().as_secs_f64().max(0.001);
-                let bps = session_bytes as f64 / elapsed;
-                let rem = offer.manifest.size_bytes.saturating_sub(committed_bytes);
-                cb(TransferProgress {
-                    transfer_id: opts.transfer_id.clone(),
-                    committed_bytes,
-                    total_bytes: offer.manifest.size_bytes,
-                    bytes_per_sec: bps,
-                    eta_seconds: if bps > 1.0 {
-                        Some(rem as f64 / bps)
-                    } else {
-                        None
-                    },
-                });
-            }
-        }
-
-        let tp_hash = temp_path.clone();
-        let (actual_size, actual_sha) =
-            tokio::task::spawn_blocking(move || compute_file_sha256(&tp_hash))
-                .await
-                .map_err(|e| CoreError::Transport(format!("pull hash task failed: {e}")))??;
-
-        if actual_size != offer.manifest.size_bytes || actual_sha != offer.expected_file_sha256 {
-            local_store.update_status(
-                &opts.transfer_id,
-                TransferStatus::CorruptedTemp,
-                Some("pull final SHA-256 mismatch"),
-            )?;
-            return Err(CoreError::TempFileCorrupted(
-                "pull final SHA-256 or size mismatch".into(),
-            ));
-        }
-
-        let dest_path = resolve_safe_destination(
-            &opts.receive_dir,
-            &offer.manifest.relative_path,
-            opts.conflict_policy,
-        )?;
-        local_store.set_candidate_final_path(&opts.transfer_id, &dest_path)?;
-
-        let tp_commit = temp_path.clone();
-        let dp_commit = dest_path.clone();
-        tokio::task::spawn_blocking(move || atomic_commit_file(&tp_commit, &dp_commit))
-            .await
-            .map_err(|e| CoreError::Transport(format!("pull atomic commit failed: {e}")))??;
-
-        opts.fault_injector
-            .trigger(FaultPoint::AfterFileCommitBeforeFinalizeDb, None)?;
-
-        local_store.mark_completed(&opts.transfer_id, &dest_path, &actual_sha)?;
-
-        opts.fault_injector
-            .trigger(FaultPoint::AfterFinalizeDbBeforeAck, None)?;
-
-        let _ = self
-            .send_pull_complete(&opts.transfer_id, &actual_sha, actual_size)
-            .await;
-
-        Ok(TransferSummary {
-            transfer_id: opts.transfer_id,
-            direction: TransferDirection::Pull,
-            final_sha256: actual_sha,
-            final_path: dest_path.to_string_lossy().to_string(),
-            total_bytes: offer.manifest.size_bytes,
-            chunks_transferred,
-            chunks_skipped_committed: skipped,
-            already_completed: false,
-            elapsed_ms: started.elapsed().as_millis(),
-            compression_saved_bytes: 0,
-        })
-    }
-
-    async fn send_pull_complete(
-        &self,
-        transfer_id: &str,
-        final_sha256: &str,
-        bytes_verified: u64,
-    ) -> Result<CompletePullResponse> {
-        let token = self.make_auth_token(transfer_id, TransferDirection::Pull, 300);
-        let mut headers = json_headers();
-        headers.insert(HDR_AUTH, token.parse().unwrap());
-        let path = format!("/api/v1/offers/{transfer_id}/complete");
-        let (status, _, body) = self
-            .send_raw(
-                Method::POST,
-                &path,
-                headers,
-                Bytes::from(serde_json::to_vec(&CompletePullRequest {
-                    final_sha256: final_sha256.to_string(),
-                    bytes_verified,
-                })?),
-            )
-            .await?;
-        parse_json_or_err(status, &body)
-    }
-
     async fn send_raw(
         &self,
         method: Method,
@@ -1204,68 +660,26 @@ impl ZTransferClient {
         headers: HeaderMap,
         body: Bytes,
     ) -> Result<(StatusCode, HeaderMap, Bytes)> {
-        send_raw_with_tls(
-            self.server_addr,
-            &self.tls_connector,
-            method,
-            path,
-            headers,
-            body,
-        )
-        .await
+        let verifying = path.ends_with("/finalize");
+        if verifying {
+            self.report(Activity::Phase("verifying"));
+        }
+        if method == Method::PUT && (path.contains("/chunks/") || path.contains("/bundles/")) {
+            self.report(Activity::Payload(body.len() as u64));
+        }
+        let response = self
+            .channels
+            .request(
+                self.server_addr,
+                &self.tls_connector,
+                Exchange::new(method, path, headers, body).resuming(self.resume_hint),
+            )
+            .await;
+        if verifying {
+            self.report(Activity::Phase("in_progress"));
+        }
+        response
     }
-}
-
-async fn send_raw_with_tls(
-    server_addr: SocketAddr,
-    tls_connector: &TlsConnector,
-    method: Method,
-    path: &str,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<(StatusCode, HeaderMap, Bytes)> {
-    let tcp = TcpStream::connect(server_addr)
-        .await
-        .map_err(|e| CoreError::Transport(format!("connect {server_addr}: {e}")))?;
-    let server_name = ServerName::try_from("ztransfer.local")
-        .map_err(|e| CoreError::Crypto(format!("invalid server name: {e}")))?;
-    let tls = tls_connector
-        .connect(server_name, tcp)
-        .await
-        .map_err(|e| CoreError::Crypto(format!("mTLS handshake failed: {e}")))?;
-
-    let io = TokioIo::new(tls);
-    let (mut sender, conn) = http1::handshake(io)
-        .await
-        .map_err(|e| CoreError::Transport(format!("HTTP/1.1 handshake failed: {e}")))?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-
-    let mut req_builder = Request::builder()
-        .method(method)
-        .uri(path)
-        .header(http::header::HOST, "ztransfer.local");
-    for (k, v) in &headers {
-        req_builder = req_builder.header(k, v);
-    }
-    let req = req_builder
-        .body(Full::new(body))
-        .map_err(|e| CoreError::Transport(format!("request build error: {e}")))?;
-
-    let resp = sender
-        .send_request(req)
-        .await
-        .map_err(|e| CoreError::Transport(format!("request failed: {e}")))?;
-    let status = resp.status();
-    let resp_headers = resp.headers().clone();
-    let resp_body = resp
-        .into_body()
-        .collect()
-        .await
-        .map_err(|e| CoreError::Transport(format!("response body read failed: {e}")))?
-        .to_bytes();
-    Ok((status, resp_headers, resp_body))
 }
 
 fn json_headers() -> HeaderMap {

@@ -1,6 +1,18 @@
 // Copyright 2026 ZTransfer Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+mod batches;
+mod bundles;
+mod chunks;
+pub(crate) use chunks::VerifiedChunk;
+mod discard;
+pub(crate) use discard::DiscardRequest;
+mod incoming;
+pub(crate) use incoming::RECENT;
+mod jobs;
+mod repair;
+mod staging;
+mod tasks;
 use crate::crypto::now_unix_secs;
 use crate::error::{CoreError, Result};
 use crate::protocol::{
@@ -72,7 +84,9 @@ pub struct PullOfferRecord {
 /// Crash-safe SQLite WAL state store for ZTransfer.
 #[derive(Clone)]
 pub struct StateStore {
+    data_dir: PathBuf,
     conn: Arc<Mutex<Connection>>,
+    locks: tasks::TransferLocks,
 }
 
 impl StateStore {
@@ -110,6 +124,52 @@ impl StateStore {
                 status TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS batch_plans (
+                batch_id TEXT PRIMARY KEY REFERENCES batches(batch_id) ON DELETE CASCADE,
+                destination TEXT NOT NULL,
+                proposal_digest TEXT NOT NULL,
+                conflict_policy TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS batch_roots (
+                batch_id TEXT NOT NULL REFERENCES batches(batch_id) ON DELETE CASCADE,
+                original TEXT NOT NULL,
+                resolved TEXT NOT NULL,
+                PRIMARY KEY(batch_id,original)
+            );
+            CREATE TABLE IF NOT EXISTS batch_members (
+                batch_id TEXT NOT NULL REFERENCES batches(batch_id) ON DELETE CASCADE,
+                group_id INTEGER NOT NULL,
+                position INTEGER NOT NULL,
+                relative_path TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                modified INTEGER NOT NULL,
+                candidate TEXT,
+                sha256 TEXT,
+                PRIMARY KEY(batch_id,group_id,position)
+            );
+
+            CREATE TABLE IF NOT EXISTS batch_stats (
+                batch_id TEXT PRIMARY KEY REFERENCES batches(batch_id) ON DELETE CASCADE,
+                files_done INTEGER NOT NULL DEFAULT 0,
+                bytes_small INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT
+            );
+            CREATE TABLE IF NOT EXISTS batch_children (
+                transfer_id TEXT PRIMARY KEY REFERENCES transfers(transfer_id) ON DELETE CASCADE,
+                batch_id TEXT NOT NULL REFERENCES batches(batch_id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_batch_children ON batch_children(batch_id);
+            CREATE TABLE IF NOT EXISTS bundle_exports (
+                batch_id TEXT NOT NULL,
+                group_id INTEGER NOT NULL,
+                position INTEGER NOT NULL,
+                stage TEXT NOT NULL,
+                stage_key TEXT NOT NULL,
+                output_key TEXT NOT NULL,
+                PRIMARY KEY (batch_id,group_id,position),
+                FOREIGN KEY (batch_id,group_id,position) REFERENCES batch_members(batch_id,group_id,position) ON DELETE CASCADE
             );
 
             CREATE TABLE IF NOT EXISTS committed_bundles (
@@ -164,6 +224,21 @@ impl StateStore {
                 created_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS receive_locations (
+                transfer_id TEXT PRIMARY KEY REFERENCES transfers(transfer_id) ON DELETE CASCADE,
+                directory TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS part_identities (
+                transfer_id TEXT PRIMARY KEY REFERENCES transfers(transfer_id) ON DELETE CASCADE,
+                file_key TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS publication_log (
+                transfer_id TEXT PRIMARY KEY REFERENCES transfers(transfer_id) ON DELETE CASCADE,
+                expected_sha TEXT NOT NULL,
+                file_key TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS pull_offers (
                 transfer_id TEXT PRIMARY KEY,
                 sender_fingerprint TEXT NOT NULL,
@@ -183,6 +258,35 @@ impl StateStore {
                 updated_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS outbound_jobs (
+                job_id TEXT PRIMARY KEY,
+                descriptor TEXT,
+                view_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_job_time ON outbound_jobs(updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS receive_discards (
+                kind TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                done INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(kind,item_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS hidden_history (
+                kind TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                PRIMARY KEY(kind,item_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_transfer_open ON transfers(status)
+                WHERE status NOT IN ('completed','rejected');
+            CREATE INDEX IF NOT EXISTS idx_transfer_closed ON transfers(updated_at DESC,transfer_id)
+                WHERE status IN ('completed','rejected');
+            CREATE INDEX IF NOT EXISTS idx_batch_open ON batches(status)
+                WHERE status NOT IN ('completed','rejected');
+            CREATE INDEX IF NOT EXISTS idx_batch_closed ON batches(updated_at DESC,batch_id)
+                WHERE status IN ('completed','rejected');
             CREATE TABLE IF NOT EXISTS app_settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL,
@@ -203,8 +307,20 @@ impl StateStore {
             [],
         );
         Ok(Self {
+            data_dir: db_path.parent().unwrap_or(Path::new(".")).to_owned(),
             conn: Arc::new(Mutex::new(conn)),
+            locks: Default::default(),
         })
+    }
+
+    /// Query only the session marker. Never export pair secrets to the UI.
+    pub(crate) fn has_pairing_session(&self, id: &str) -> Result<bool> {
+        let conn = self.conn.lock().expect("sqlite mutex poisoned");
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM paired_peers WHERE session_id = ?1)",
+            [id],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn upsert_paired_peer(&self, peer: &PairedPeer) -> Result<()> {
@@ -217,9 +333,11 @@ impl StateStore {
                session_id = excluded.session_id,
                session_secret_hex = excluded.session_secret_hex,
                paired_at = excluded.paired_at,
-               trusted = CASE WHEN excluded.trusted = 1 THEN 1 ELSE paired_peers.trusted END,
-               auto_accept = CASE WHEN excluded.auto_accept = 1 THEN 1 ELSE paired_peers.auto_accept END,
-               default_save_dir = COALESCE(excluded.default_save_dir, paired_peers.default_save_dir)",
+               trusted = excluded.trusted,
+               auto_accept = CASE WHEN excluded.trusted=0 THEN 0
+                    WHEN excluded.auto_accept=1 THEN 1 ELSE paired_peers.auto_accept END,
+               default_save_dir = CASE WHEN excluded.trusted=0 THEN NULL
+                    ELSE COALESCE(excluded.default_save_dir,paired_peers.default_save_dir) END",
             params![
                 peer.peer_fingerprint,
                 peer.display_name,
@@ -227,7 +345,7 @@ impl StateStore {
                 hex::encode(peer.session_secret),
                 peer.paired_at,
                 if peer.trusted { 1i64 } else { 0i64 },
-                if peer.auto_accept { 1i64 } else { 0i64 },
+                if peer.trusted && peer.auto_accept { 1i64 } else { 0i64 },
                 peer.default_save_dir,
             ],
         )?;
@@ -251,14 +369,19 @@ impl StateStore {
     ) -> Result<()> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
         // Auto-accept is ONLY permitted for long-term trusted peers.
-        conn.execute(
-            "UPDATE paired_peers SET auto_accept = CASE WHEN trusted = 1 THEN ?1 ELSE 0 END, default_save_dir = ?2 WHERE peer_fingerprint = ?3",
+        let changed=conn.execute(
+            "UPDATE paired_peers SET auto_accept=?1, default_save_dir=?2 WHERE peer_fingerprint=?3 AND trusted=1",
             params![
                 if auto_accept { 1i64 } else { 0i64 },
                 default_save_dir,
                 peer_fingerprint
             ],
         )?;
+        if changed != 1 {
+            return Err(CoreError::InvalidState(
+                "仅长期信任的设备可设置自动接收".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -374,55 +497,6 @@ impl StateStore {
         Ok(peers)
     }
 
-    pub fn create_batch(&self, batch: &BatchRecord) -> Result<()> {
-        let now = now_unix_secs();
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
-        conn.execute(
-            "INSERT OR IGNORE INTO batches (
-                batch_id, peer_fingerprint, original_root_folder, resolved_root_folder,
-                total_files, total_bytes, total_bundles, status, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![
-                batch.batch_id,
-                batch.peer_fingerprint,
-                batch.original_root_folder,
-                batch.resolved_root_folder,
-                batch.total_files as i64,
-                batch.total_bytes as i64,
-                batch.total_bundles as i64,
-                batch.status.as_str(),
-                now,
-                now,
-            ],
-        )?;
-        Ok(())
-    }
-
-    pub fn get_batch(&self, batch_id: &str) -> Result<Option<BatchRecord>> {
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
-        conn.query_row(
-            "SELECT batch_id, peer_fingerprint, original_root_folder, resolved_root_folder,
-                    total_files, total_bytes, total_bundles, status
-             FROM batches WHERE batch_id = ?1",
-            params![batch_id],
-            |r| {
-                let st_s: String = r.get(7)?;
-                Ok(BatchRecord {
-                    batch_id: r.get(0)?,
-                    peer_fingerprint: r.get(1)?,
-                    original_root_folder: r.get(2)?,
-                    resolved_root_folder: r.get(3)?,
-                    total_files: r.get::<_, i64>(4)? as u64,
-                    total_bytes: r.get::<_, i64>(5)? as u64,
-                    total_bundles: r.get::<_, i64>(6)? as u64,
-                    status: TransferStatus::parse(&st_s).unwrap_or(TransferStatus::InProgress),
-                })
-            },
-        )
-        .optional()
-        .map_err(CoreError::from)
-    }
-
     pub fn get_committed_bundle_sha(
         &self,
         batch_id: &str,
@@ -477,9 +551,16 @@ impl StateStore {
                 now
             ],
         )?;
+        let bytes: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(size_bytes),0) FROM batch_members
+            WHERE batch_id=?1 AND group_id=?2",
+            params![batch_id, bundle_index as i64],
+            |r| r.get(0),
+        )?;
+        Self::advance_batch(&tx, batch_id, file_count as i64, bytes)?;
         tx.execute(
-            "UPDATE batches SET updated_at = ?1 WHERE batch_id = ?2",
-            params![now, batch_id],
+            "DELETE FROM bundle_exports WHERE batch_id=?1 AND group_id=?2",
+            params![batch_id, bundle_index as i64],
         )?;
         tx.commit()?;
         Ok(false)
@@ -499,6 +580,31 @@ impl StateStore {
     }
 
     pub fn create_transfer(&self, record: &TransferRecord) -> Result<()> {
+        self.create_member(record, None, None)
+    }
+    pub(crate) fn create_member(
+        &self,
+        record: &TransferRecord,
+        batch: Option<&str>,
+        destination: Option<&Path>,
+    ) -> Result<()> {
+        let key = if Path::new(&record.temp_path).try_exists()? {
+            Some(crate::storage::file_key(&crate::storage::existing_stage(
+                Path::new(&record.temp_path),
+            )?)?)
+        } else {
+            None
+        };
+        self.insert_member(record, batch, destination, key.as_deref())
+    }
+
+    fn insert_member(
+        &self,
+        record: &TransferRecord,
+        batch: Option<&str>,
+        destination: Option<&Path>,
+        key: Option<&str>,
+    ) -> Result<()> {
         let now = now_unix_secs();
         let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
         let tx = conn.transaction()?;
@@ -549,6 +655,24 @@ impl StateStore {
              VALUES (?1, ?2, ?3)",
             params![record.transfer_id, record.temp_path, now],
         )?;
+        if let Some(destination) = destination {
+            tx.execute(
+                "INSERT INTO receive_locations(transfer_id,directory) VALUES(?1,?2)",
+                params![record.transfer_id, destination.to_string_lossy()],
+            )?;
+        }
+        if let Some(parent) = batch {
+            tx.execute(
+                "INSERT INTO batch_children(transfer_id,batch_id) VALUES(?1,?2)",
+                params![record.transfer_id, parent],
+            )?;
+        }
+        if let Some(key) = key {
+            tx.execute(
+                "INSERT INTO part_identities(transfer_id,file_key) VALUES (?1,?2)",
+                params![record.transfer_id, key],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -577,7 +701,8 @@ impl StateStore {
                     head_sha256, tail_sha256, file_version_hash, conflict_policy,
                     status, committed_bytes, temp_path, candidate_final_path,
                     final_path, final_sha256, last_error
-             FROM transfers ORDER BY updated_at DESC",
+             FROM transfers WHERE NOT EXISTS(SELECT 1 FROM hidden_history WHERE kind='receive' AND item_id=transfer_id)
+             ORDER BY updated_at DESC, rowid DESC",
         )?;
         let rows = stmt.query_map([], Self::map_transfer_row)?;
         let mut out = Vec::new();
@@ -702,8 +827,8 @@ impl StateStore {
         )?;
 
         let committed_bytes: i64 = tx.query_row(
-            "SELECT COALESCE(SUM(length), 0) FROM received_chunks WHERE transfer_id = ?1",
-            params![transfer_id],
+            "SELECT committed_bytes + ?2 FROM transfers WHERE transfer_id = ?1",
+            params![transfer_id, i64::from(length)],
             |r| r.get(0),
         )?;
 
@@ -736,7 +861,7 @@ impl StateStore {
 
     /// Return up to 3 representative committed chunk digests (first, middle, last)
     /// so a resuming sender can verify source-file stability even against silent mid-file edits.
-    pub fn get_sample_committed_hashes(&self, transfer_id: &str) -> Result<Vec<ChunkDigest>> {
+    pub(crate) fn committed_hashes(&self, transfer_id: &str) -> Result<Vec<ChunkDigest>> {
         let conn = self.conn.lock().expect("sqlite mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT chunk_index, sha256 FROM received_chunks WHERE transfer_id = ?1 ORDER BY chunk_index ASC",
@@ -750,6 +875,11 @@ impl StateStore {
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
+        Ok(all)
+    }
+
+    pub fn get_sample_committed_hashes(&self, transfer_id: &str) -> Result<Vec<ChunkDigest>> {
+        let all = self.committed_hashes(transfer_id)?;
         if all.len() <= 3 {
             return Ok(all);
         }
@@ -779,10 +909,10 @@ impl StateStore {
         let now = now_unix_secs();
         let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
         let tx = conn.transaction()?;
-        tx.execute(
+        let marked = tx.execute(
             "UPDATE transfers
              SET status = ?1, final_path = ?2, final_sha256 = ?3, last_error = NULL, updated_at = ?4
-             WHERE transfer_id = ?5",
+             WHERE transfer_id = ?5 AND status!='completed'",
             params![
                 TransferStatus::Completed.as_str(),
                 final_path.to_string_lossy().to_string(),
@@ -795,6 +925,26 @@ impl StateStore {
             "DELETE FROM owned_temp_files WHERE transfer_id = ?1",
             params![transfer_id],
         )?;
+        tx.execute(
+            "DELETE FROM part_identities WHERE transfer_id=?1",
+            [transfer_id],
+        )?;
+        tx.execute(
+            "DELETE FROM publication_log WHERE transfer_id=?1",
+            [transfer_id],
+        )?;
+        if marked != 0 {
+            let parent: Option<String> = tx
+                .query_row(
+                    "SELECT batch_id FROM batch_children WHERE transfer_id=?1",
+                    [transfer_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = parent {
+                Self::advance_batch(&tx, &id, 1, 0)?;
+            }
+        }
         tx.commit()?;
         Ok(())
     }
@@ -806,11 +956,37 @@ impl StateStore {
         last_error: Option<&str>,
     ) -> Result<()> {
         let now = now_unix_secs();
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
-        conn.execute(
-            "UPDATE transfers SET status = ?1, last_error = ?2, updated_at = ?3 WHERE transfer_id = ?4",
+        let mut conn = self.conn.lock().expect("sqlite mutex poisoned");
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE transfers SET status = ?1, last_error = ?2, updated_at = ?3
+             WHERE transfer_id = ?4 AND status NOT IN ('completed','rejected')",
             params![status.as_str(), last_error, now, transfer_id],
         )?;
+        if changed == 0 {
+            return Ok(());
+        }
+        // A member normally has no row of its own on screen. Change its
+        // parent in the same transaction, keeping committed receipts intact.
+        if matches!(
+            status,
+            TransferStatus::PausedInsufficientStorage
+                | TransferStatus::PausedCancelled
+                | TransferStatus::SourceChanged
+                | TransferStatus::CorruptedTemp
+        ) {
+            let parent: Option<String> = tx
+                .query_row(
+                    "SELECT batch_id FROM batch_children WHERE transfer_id=?1",
+                    [transfer_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = parent {
+                Self::note_batch_problem(&tx, &id, status, last_error)?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -831,22 +1007,39 @@ impl StateStore {
             return Ok(false);
         };
         let path = PathBuf::from(&path_str);
-        let expected_staging = target_dir.join(STAGING_DIR_NAME);
-        let mut removed = false;
-        if path.exists() && expected_staging.exists() {
-            let canon_staging = std::fs::canonicalize(&expected_staging)?;
-            let canon_temp = std::fs::canonicalize(&path)?;
-            if canon_temp.starts_with(&canon_staging) {
-                std::fs::remove_file(&canon_temp)?;
-                removed = true;
-            }
+        if staging::validated_root(&path, transfer_id).ok() != Some(target_dir) {
+            return Ok(false);
         }
-        let conn = self.conn.lock().expect("sqlite mutex poisoned");
-        conn.execute(
-            "DELETE FROM owned_temp_files WHERE transfer_id = ?1",
-            params![transfer_id],
+        let Some(key) = self.part_key(transfer_id)? else {
+            return Ok(false);
+        };
+        if !path.try_exists()? {
+            return Ok(false);
+        }
+        let Ok(file) = crate::storage::existing_stage(&path) else {
+            return Ok(false);
+        };
+        if crate::storage::file_key(&file)? != key {
+            return Ok(false);
+        }
+        std::fs::remove_file(&path)?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM owned_temp_files WHERE transfer_id=?1",
+            [transfer_id],
         )?;
-        Ok(removed)
+        tx.execute(
+            "DELETE FROM part_identities WHERE transfer_id=?1",
+            [transfer_id],
+        )?;
+        tx.execute(
+            "DELETE FROM received_chunks WHERE transfer_id=?1",
+            [transfer_id],
+        )?;
+        tx.execute("UPDATE transfers SET committed_bytes=0, status='rejected',last_error='已取消并丢弃临时数据' WHERE transfer_id=?1 AND status!='completed'",[transfer_id])?;
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn create_pull_offer(&self, offer: &PullOfferRecord) -> Result<()> {
@@ -944,7 +1137,8 @@ impl StateStore {
             "SELECT transfer_id, sender_fingerprint, receiver_fingerprint, source_path,
                     relative_path, size_bytes, mtime_unix_ns, chunk_size, total_chunks,
                     head_sha256, tail_sha256, file_version_hash, expected_file_sha256, status
-             FROM pull_offers ORDER BY created_at DESC LIMIT 100",
+             FROM pull_offers WHERE NOT EXISTS(SELECT 1 FROM hidden_history WHERE kind='offer' AND item_id=transfer_id)
+             ORDER BY created_at DESC LIMIT 100",
         )?;
         let rows = stmt.query_map([], Self::map_offer_row)?;
         let mut out = Vec::new();

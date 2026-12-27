@@ -1,151 +1,171 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>ZTransfer</title>
-  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="styles.css">
+  <script src="format.js" defer></script>
+  <script src="device-lists.js" defer></script>
+  <script src="ui.js" defer></script>
+  <script src="transfers.js" defer></script>
+  <script src="dialogs.js" defer></script>
+  <script src="phone-search.js" defer></script>
+  <script src="hotspot.js" defer></script>
+  <script src="app.js" defer></script>
 </head>
 <body>
-  <header class="topbar">
+<svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="m10 3 .4-1h3.2l.6 2.6 2 .9 2.4-1.4 2.2 2.3-1.4 2.3.9 2 2.7.6v3.1l-2.7.6-.9 1.9 1.4 2.3-2.2 2.3-2.4-1.4-2 .8-.6 2.6h-3.2l-.6-2.6-2-.8-2.4 1.4-2.2-2.3 1.4-2.3-.9-1.9L1 14.4v-3.1l2.7-.6.9-2-1.4-2.3 2.2-2.3 2.4 1.4 2-.9Z" transform="translate(1.35 .7) scale(.89)"/><circle cx="12" cy="12.2" r="3.5"/></symbol>
+  <symbol id="i-devices" viewBox="0 0 24 24"><path d="M12 18H3a1 1 0 0 1-1-1V5c0-.6.4-1 1-1h15a1 1 0 0 1 1 1v2M5 21h7m-3-3v3"/><rect x="15" y="10" width="7" height="12" rx="1.6"/><path d="M18 19h1"/></symbol>
+  <symbol id="i-laptop" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M1 20h22"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16c0 1.1.9 2 2 2h12a2 2 0 0 0 2-2V8l-6-6Z"/><path d="M14 2v6h6M8 13h8m-8 4h5"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 5a1 1 0 0 1 1-1h5l2.4 2.5H20a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a1 1 0 0 1 1-1ZM2 10h20"/></symbol>
+  <symbol id="i-open" viewBox="0 0 24 24"><path d="M11 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-6M14 3h7v7M21 3 10 14"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M5 16h-.5A1.5 1.5 0 0 1 3 14.5v-10A1.5 1.5 0 0 1 4.5 3h10A1.5 1.5 0 0 1 16 4.5V5"/></symbol>
+  <symbol id="i-reload" viewBox="0 0 24 24"><path d="M20 8a9 9 0 1 0 0 8m.2-13v5.7h-5.7"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  <symbol id="i-right" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+  <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 17V3m-6 6 6-6 6 6M3 16v3a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-3"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 3v14m-6-6 6 6 6-6M3 16v3a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-3"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="m21.5 2.5-8 19-3-8-8-3zM10.5 13.5l11-11"/></symbol>
+  <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8.5M3 3v5.5h5.5M12 7v5l3.4 2"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+  <symbol id="i-wifi" viewBox="0 0 24 24"><path d="M2 8a16 16 0 0 1 20 0M5 12a11 11 0 0 1 14 0m-11 4a6 6 0 0 1 8 0M12 20v-.2"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 2 8 3v6c0 5-3 9-8 11-5-2-8-6-8-11V5zM8.5 12l2.5 2.5 4.5-5"/></symbol>
+  <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.3 9a2.7 2.7 0 1 1 4.4 2.1C12.3 12.3 12 12.5 12 14m0 3v-.2"/></symbol>
+  <symbol id="i-qr" viewBox="0 0 24 24"><path d="M3 3h7v7H3zm11 0h7v7h-7zM3 14h7v7H3zm11 0h2.5v2.5H14zm7 0v3m-7 4h3m4-.1V21"/></symbol>
+</svg>
+<header class="topbar">
+  <div class="wrap topline">
     <div class="brand">
-      <span class="badge">Z</span>
-      <div>
-        <div class="name-row">
-          <input id="nickname-input" class="nick-input" type="text" value="我的 Windows 电脑" title="点击修改设备昵称" />
-        </div>
-        <p class="subtitle" id="recv-summary">接收目录：加载中...</p>
-      </div>
+      <svg viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#2866ed"/><path d="M9 9h19L15 23h12v4H7l13-14H9Z" fill="white"/><path d="M24 19h4v4h-8Z" fill="#79e2ed"/></svg>
+      ZTransfer
     </div>
-
-    <div class="controls">
-      <div class="segmented" role="group" aria-label="可见性模式">
-        <button class="seg-btn active" data-vis="everyone">所有人可见</button>
-        <button class="seg-btn" data-vis="trusted_only">仅信任设备</button>
-        <button class="seg-btn" data-vis="invisible">不可见</button>
-      </div>
-      <button id="btn-choose-recv" class="ghost">修改默认保存目录</button>
-      <button id="btn-trusted-modal" class="ghost">已信任设备 (<span id="trusted-count">0</span>)</button>
-    </div>
-  </header>
-
-  <!-- Active temporary Wi-Fi Direct / BLE direct-link banner -->
-  <section id="direct-link-banner" class="banner direct-banner hidden">
-    <div>
-      <div class="banner-title">无局域网临时直连已激活</div>
-      <div class="banner-sub" id="direct-link-detail">临时热点运行中</div>
-    </div>
-    <button id="btn-close-direct-link" class="danger">关闭临时直连</button>
-  </section>
-
-  <!-- Active 6-digit PIN banner (Initiator) -->
-  <section id="outbound-pin-banner" class="banner pin-banner hidden">
-    <div>
-      <div class="banner-title">请在 <strong id="pin-target-name">对端设备</strong> 输入以下 6 位配对码</div>
-      <div class="banner-sub" id="pin-status-text">2 分钟内有效 · 输错 5 次自动作废</div>
-    </div>
-    <div style="display:flex;align-items:center;gap:12px;">
-      <div class="big-pin" id="big-pin-value">000 000</div>
-      <button id="btn-cancel-outbound-pin" class="danger">取消发送</button>
-    </div>
-  </section>
-
-  <!-- Incoming 6-digit PIN confirmation prompt (Receiver) -->
-  <section id="incoming-pin-container" class="stack"></section>
-
-  <!-- Incoming file/folder confirmation prompt (Receiver) -->
-  <section id="incoming-transfer-container" class="stack"></section>
-
-  <main class="layout">
-    <section class="panel send-panel">
-      <div id="dropzone" class="dropzone">
-        <div class="drop-icon">⬇</div>
-        <h2>拖入文件或文件夹即可发送</h2>
-        <p class="hint">自动保留目录结构与空文件夹 · 智能 Zstd 压缩不拖慢总耗时 · 断点续传</p>
-        <div class="btn-row">
-          <button id="btn-pick-files" class="primary">选择文件</button>
-          <button id="btn-pick-folder">选择文件夹</button>
-        </div>
-      </div>
-
-      <div id="staged-box" class="staged hidden">
-        <div class="panel-head">
-          <strong>待发送列表 (<span id="staged-count">0</span>)</strong>
-          <button id="btn-clear-staged" class="text-btn">清空</button>
-        </div>
-        <ul id="staged-list" class="staged-list"></ul>
-        <label class="trust-check">
-          <input type="checkbox" id="chk-trust-outbound" checked />
-          首次配对后长期信任目标设备（下次免输 6 位码）
-        </label>
-      </div>
-    </section>
-
-    <section class="panel right-panel">
-      <!-- 1. Connected Devices -->
-      <div id="connected-devices-section" class="list-section hidden">
-        <div class="panel-head">
-          <h2>已连接设备 (<span id="connected-count">0</span>)</h2>
-          <span class="hint">已自动从下方发现列表移入此处</span>
-        </div>
-        <div id="connected-devices-list" class="device-grid"></div>
-      </div>
-
-      <!-- 2. LAN Devices -->
-      <div class="list-section">
-        <div class="panel-head">
-          <h2>局域网设备</h2>
-          <div class="head-actions">
-            <button id="btn-lan-multi" class="mini-btn">多选</button>
-            <button id="btn-lan-batch-send" class="mini-btn primary hidden">群发 (<span id="lan-sel-count">0</span>)</button>
-          </div>
-        </div>
-        <div id="devices-list" class="device-grid">
-          <div class="empty-state">正在局域网搜索附近运行 ZTransfer 的设备...</div>
-        </div>
-      </div>
-
-      <!-- 3. BLE Discovered Devices -->
-      <div class="list-section" style="margin-top: 12px;">
-        <div class="panel-head">
-          <div>
-            <h2>蓝牙发现设备</h2>
-            <span class="hint" id="ble-status-hint">蓝牙扫描中</span>
-          </div>
-          <div class="head-actions">
-            <button id="btn-ble-multi" class="mini-btn">多选</button>
-            <button id="btn-ble-batch-send" class="mini-btn primary hidden">队列群发 (<span id="ble-sel-count">0</span>)</button>
-          </div>
-        </div>
-        <div id="ble-queue-bar" class="queue-bar hidden"></div>
-        <div id="ble-devices-list" class="device-grid">
-          <div class="empty-state">正在扫描附近开启蓝牙的 ZTransfer 设备...</div>
-        </div>
-      </div>
-
-      <div class="panel-head" style="margin-top: 16px;">
-        <h2>传输任务</h2>
-      </div>
-      <div id="transfers-list" class="transfer-list">
-        <div class="empty-state">暂无传输任务</div>
-      </div>
-    </section>
-  </main>
-
-  <!-- Trusted Devices Management Modal -->
-  <div id="trusted-modal" class="modal hidden">
-    <div class="modal-card">
-      <div class="panel-head">
-        <h2>已信任设备管理</h2>
-        <button id="btn-close-modal" class="text-btn">关闭</button>
-      </div>
-      <p class="hint">已信任设备无需再次输入 6 位配对码。可单独开启「自动保存」，仍会自动重命名防覆盖。</p>
-      <div id="trusted-list" class="trusted-list"></div>
-    </div>
+    <nav aria-label="主要功能">
+      <button id="home-tab" aria-current="page">文件互传</button>
+      <button id="history-tab">传输记录<span class="nav-count" id="active-count" hidden></span></button>
+    </nav>
+    <div class="spacer"></div>
+    <button id="my-device" class="bare ellipsis"><span id="dot"></span><span id="device-name" class="ellipsis">正在启动</span></button>
+    <button class="icon-btn" id="settings" title="设置" aria-label="设置"><svg><use href="#i-settings"/></svg></button>
   </div>
-
-  <footer class="footer" id="toast-bar">就绪 · 局域网端到端 mTLS 1.3 加密直传</footer>
-  <script src="device-lists.js"></script>
-  <script src="app.js"></script>
+</header>
+<main class="wrap">
+  <div id="connection-alert" hidden class="warning" role="status"></div>
+  <section id="home" aria-label="发送与连接">
+    <div id="rejoin" class="card row" hidden>
+      <div class="grow" role="status">
+        <strong class="ellipsis" id="rejoin-name"></strong>
+        <div class="caption" id="rejoin-hint"></div>
+      </div>
+      <button class="text" id="rejoin-later">稍后</button>
+      <button class="compact primary" id="rejoin-continue" hidden>继续原任务</button>
+    </div>
+    <div class="dashboard">
+      <div class="column">
+        <section class="card compose">
+          <div class="heading"><h2>发送文件<span class="subcount" id="staged-count"></span></h2>
+            <button class="text" id="clear-files" hidden>全部移除</button>
+          </div>
+          <div id="dropzone">
+            <div id="empty-files">
+              <svg class="illustration" viewBox="0 0 145 92" aria-hidden="true">
+                <ellipse cx="71" cy="80" rx="53" ry="6" fill="#5083ed" opacity=".09"/>
+                <path d="M27 27a6 6 0 0 1 6-7h24l9 10h38q7 0 7 8l-4 35q-.5 6-8 6H43q-6 0-7-6Z" fill="#6095ff"/>
+                <g transform="rotate(11 70 41)"><rect x="50" y="8" width="47" height="54" rx="5" fill="#fff" stroke="#c5d9ff" stroke-width="1.7"/>
+                  <path d="M58 20h31m-31 7h20m-20 7h28" stroke="#adcaff" stroke-width="3" stroke-linecap="round"/></g>
+                <path d="M39 80q-6 0-6-7l4-27q1-6 7-6h65q7 0 5 8l-6 26q-1 6-7 6Z" fill="#326fed"/>
+                <path d="M56 56h26L66 68h15" fill="none" stroke="#f5faff" stroke-width="4" transform="translate(0 -2)"/>
+                <path d="m103 27 26-14-9 29-6-10-11-5Z" fill="#52ccbd"/><path d="m114 32 15-19" stroke="#008d88" stroke-width="1.5"/>
+                <path d="M16 42h8m-4-4v8m97 18h8m-4-4v8" stroke="#7fa6fb" stroke-width="2.5" stroke-linecap="round"/>
+                <circle cx="33" cy="10" r="3.5" fill="#ffaa67"/>
+              </svg>
+              <div>拖放文件或文件夹到这里</div>
+            </div>
+            <ul id="files" class="scroll-list" aria-label="待发送项目" hidden></ul>
+            <div class="row center picker-actions">
+              <button id="pick-files" class="primary"><svg><use href="#i-plus"/></svg>选择文件</button>
+              <button id="pick-folders"><svg><use href="#i-folder"/></svg>选择文件夹</button>
+            </div>
+          </div>
+        </section>
+        <section class="card devices">
+          <div class="heading"><h2>同网设备<span class="subcount" id="devices-count"></span></h2>
+            <div class="row"><button class="text" id="multi" hidden>多选</button>
+            <button class="compact primary" id="multi-send" hidden>发送</button></div>
+          </div>
+          <div id="devices" class="scroll-list"></div>
+          <div class="blank" id="no-devices">
+            <span class="circle"><svg><use href="#i-devices"/></svg></span>
+            <div><strong id="lan-title">正在查找同网设备</strong><p id="lan-description">两端打开 ZTransfer，选好文件后直接点设备旁的「发送」。</p></div>
+          </div>
+        </section>
+      </div>
+      <aside class="column">
+        <section class="card qr-card">
+          <div class="heading"><h2 id="link-title">跨网连接</h2>
+            <div class="row hot-nav"><button class="text" id="hotspot" disabled><svg><use href="#i-wifi"/></svg><span id="hotspot-label">更多方式</span></button>
+            <button class="icon-btn" id="help" aria-label="连接帮助" title="连接帮助"><svg><use href="#i-help"/></svg></button></div>
+          </div>
+          <div id="cross-panel">
+            <div class="link-art" aria-hidden="true"><span><svg><use href="#i-laptop"/></svg></span><svg><use href="#i-wifi"/></svg><span><svg><use href="#i-qr"/></svg></span></div>
+            <strong id="cross-title">不在同一网络？</strong>
+            <p id="cross-text">手机扫码开临时热点，电脑找到后自动加入。连接后两端都能发文件。</p>
+            <button class="primary" id="auto-phone" disabled><svg><use href="#i-qr"/></svg><span id="auto-label">显示热点码并自动加入</span></button>
+            <div class="caption" id="cross-warning">仅本次切换 Wi-Fi，可能暂时无法上网</div>
+            <button class="text" id="show-lan" disabled>同网未发现？显示普通码</button>
+          </div>
+          <div id="lan-panel" hidden>
+          <button class="qr-display" id="qr-code" title="点击放大" aria-label="放大一次性配对二维码" disabled><span>准备中…</span></button>
+          <div class="qr-note" id="qr-hint">先连同一 Wi-Fi 或热点，再扫码</div>
+          <div class="expiry" id="qr-expiry"></div>
+          <div class="row center qr-actions">
+            <button class="text" id="qr-copy" disabled><svg><use href="#i-copy"/></svg>复制口令</button>
+            <span class="divider"></span>
+            <button class="text" id="qr-refresh"><svg><use href="#i-reload"/></svg><span id="refresh-label">换一个</span></button>
+          </div>
+          <button class="text" id="close-lan">返回跨网连接</button>
+          </div>
+        </section>
+        <section class="card location">
+          <div class="heading"><h2>接收位置</h2><button id="change-dir" class="text">更改</button></div>
+          <button class="folder-link" id="open-dir"><svg><use href="#i-folder"/></svg><span class="ellipsis" id="directory">正在读取</span><svg><use href="#i-open"/></svg></button>
+          <div id="space" class="caption"></div>
+        </section>
+      </aside>
+    </div>
+    <section class="card recent" id="recent">
+      <div class="heading"><h2 id="recent-heading">最近传输</h2>
+        <button class="text" id="view-history">查看全部<svg><use href="#i-right"/></svg></button></div>
+      <div id="recent-list"></div>
+    </section>
+  </section>
+  <section class="card history" id="history" hidden>
+    <div class="heading"><h1>传输记录</h1><button id="clear-history" class="compact">清除已结束记录</button></div>
+    <div class="filters">
+      <div id="filters" class="row" aria-label="筛选">
+        <button data-filter="all" aria-pressed="true">全部</button><button data-filter="active" aria-pressed="false">进行中</button>
+        <button data-filter="receive" aria-pressed="false">接收</button><button data-filter="upload" aria-pressed="false">发送</button>
+      </div>
+      <input id="search" type="search" placeholder="搜索文件或设备" aria-label="搜索文件或设备">
+    </div>
+    <div id="history-list"></div>
+    <button class="text more" id="more-history" hidden>显示更多</button>
+  </section>
+</main>
+<div id="drag" hidden><div><svg><use href="#i-plus"/></svg>松开添加到待发送列表</div></div>
+<dialog id="panel" aria-labelledby="panel-title">
+  <form method="dialog" class="heading"><h2 id="panel-title"></h2><button class="icon-btn" aria-label="关闭"><svg><use href="#i-close"/></svg></button></form>
+  <div id="panel-body"></div>
+</dialog>
+<dialog id="decision" aria-labelledby="decision-title">
+  <h2 id="decision-title"></h2>
+  <div id="decision-body"></div>
+  <div id="decision-errors" class="error" role="alert"></div>
+</dialog>
+<div id="toast" role="status" aria-live="polite" hidden></div>
 </body>
 </html>

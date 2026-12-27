@@ -1,363 +1,46 @@
 // Copyright 2026 ZTransfer Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! ZTransfer Windows Tauri v2 backend.
-//! Zero-config local LAN discovery, BLE + Wi-Fi Direct router-less temporary networking,
-//! 3-tier visibility, 6-digit PIN SPAKE2+mTLS pairing, native file/folder pickers and
-//! OS-level drag-and-drop with 3-tier adaptive Zstd compression.
-
+//! Native desktop shell. LAN, pairing and the persistent queue live in core.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod commands;
+mod hotspot;
+mod profile;
+#[cfg(feature = "radio-prototype")]
+#[allow(dead_code)]
 mod radio;
+mod selection;
 
-use radio::ble_gatt::{
-    initiate_windows_ble_send, refresh_windows_ble_beacon, reject_windows_ble_pairing,
-    submit_windows_ble_pin,
+use selection::Selection;
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
 };
-use radio::send_queue::enqueue_ble_sequential_send;
-use radio::{BleQueueTarget, ConnectedPeerInfo, DirectLinkUiStatus, WindowsRadioController};
-use serde::Serialize;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use tauri::{DragDropEvent, Emitter, Manager, State, WindowEvent};
-use tauri_plugin_dialog::DialogExt;
-use ztransfer_core::discovery::{VisibilityMode, DEFAULT_DISCOVERY_PORT};
-use ztransfer_core::engine::{EngineStateSnapshot, ZTransferEngine};
+use tauri::{DragDropEvent, Manager, WindowEvent};
+use ztransfer_core::{discovery::DEFAULT_DISCOVERY_PORT, engine::ZTransferEngine};
 
 struct DesktopState {
-    engine: Arc<ZTransferEngine>,
-    radio: Arc<Mutex<WindowsRadioController>>,
-    dropped_paths: Mutex<Vec<String>>,
-    drag_hover: Mutex<bool>,
+    // The webview event dispatcher can outlive run_return. It must not
+    // keep the transfer queue alive past the native shell's shutdown.
+    engine: std::sync::Weak<ZTransferEngine>,
+    startup_error: Option<String>,
+    selection: Mutex<Selection>,
+    ready: Option<std::sync::mpsc::SyncSender<()>>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-struct DragStateDelta {
-    dropped_paths: Vec<String>,
-    drag_hover: bool,
-}
-
-#[tauri::command]
-fn get_state(state: State<'_, DesktopState>) -> EngineStateSnapshot {
-    state.engine.state_snapshot()
-}
-
-#[tauri::command]
-fn get_direct_link_status(state: State<'_, DesktopState>) -> DirectLinkUiStatus {
-    state.radio.lock().unwrap().ui_status.clone()
-}
-
-#[tauri::command]
-fn close_direct_link(state: State<'_, DesktopState>) -> bool {
-    state.engine.stop_direct_pull_watcher();
-    state.radio.lock().unwrap().close_session_network()
-}
-
-#[tauri::command]
-fn disconnect_connected_peer(
-    state: State<'_, DesktopState>,
-    peer_fingerprint: String,
-    transport: String,
-) {
-    if transport == "direct_wifi" {
-        state.engine.stop_direct_pull_watcher();
-        state.radio.lock().unwrap().close_session_network();
-    } else {
-        state
-            .radio
-            .lock()
-            .unwrap()
-            .remove_connected_peer(&peer_fingerprint);
+impl DesktopState {
+    fn engine(&self) -> Result<Arc<ZTransferEngine>, String> {
+        self.engine.upgrade().ok_or_else(|| {
+            self.startup_error
+                .clone()
+                .unwrap_or_else(|| "传输服务正在关闭".to_owned())
+        })
     }
 }
 
-#[tauri::command]
-fn send_paths_via_ble(
-    state: State<'_, DesktopState>,
-    ble_address: String,
-    target_nickname: String,
-    trusted_fp: Option<String>,
-    paths: Vec<String>,
-    trust_long_term: bool,
-) -> Result<(), String> {
-    if paths.is_empty() {
-        return Err("请先拖入或选择要发送的文件 / 文件夹".into());
-    }
-    initiate_windows_ble_send(
-        state.radio.clone(),
-        state.engine.clone(),
-        ble_address,
-        target_nickname,
-        trusted_fp,
-        paths,
-        trust_long_term,
-    )
-}
-
-#[tauri::command]
-fn send_paths_via_ble_queue(
-    state: State<'_, DesktopState>,
-    targets: Vec<BleQueueTarget>,
-    paths: Vec<String>,
-    trust_long_term: bool,
-) -> Result<(), String> {
-    enqueue_ble_sequential_send(
-        state.radio.clone(),
-        state.engine.clone(),
-        targets,
-        paths,
-        trust_long_term,
-    )
-}
-
-#[tauri::command]
-fn drain_drag_state(state: State<'_, DesktopState>) -> DragStateDelta {
-    let dropped_paths = {
-        let mut queue = state.dropped_paths.lock().unwrap();
-        std::mem::take(&mut *queue)
-    };
-    let drag_hover = *state.drag_hover.lock().unwrap();
-    DragStateDelta {
-        dropped_paths,
-        drag_hover,
-    }
-}
-
-#[tauri::command]
-async fn pick_files(app: tauri::AppHandle) -> Result<Vec<String>, String> {
-    tokio::task::spawn_blocking(move || {
-        let picked = app
-            .dialog()
-            .file()
-            .set_title("选择要发送的文件")
-            .blocking_pick_files();
-        let Some(items) = picked else {
-            return Vec::new();
-        };
-        items
-            .into_iter()
-            .filter_map(|fp| fp.into_path().ok())
-            .map(|p| p.to_string_lossy().to_string())
-            .collect()
-    })
-    .await
-    .map_err(|e| format!("打开文件选择器失败: {e}"))
-}
-
-#[tauri::command]
-async fn pick_folders(app: tauri::AppHandle) -> Result<Vec<String>, String> {
-    tokio::task::spawn_blocking(move || {
-        let picked = app
-            .dialog()
-            .file()
-            .set_title("选择要发送的文件夹")
-            .blocking_pick_folders();
-        let Some(items) = picked else {
-            return Vec::new();
-        };
-        items
-            .into_iter()
-            .filter_map(|fp| fp.into_path().ok())
-            .map(|p| p.to_string_lossy().to_string())
-            .collect()
-    })
-    .await
-    .map_err(|e| format!("打开文件夹选择器失败: {e}"))
-}
-
-#[tauri::command]
-async fn pick_receive_dir(
-    app: tauri::AppHandle,
-    state: State<'_, DesktopState>,
-) -> Result<Option<String>, String> {
-    let picked = tokio::task::spawn_blocking(move || {
-        app.dialog()
-            .file()
-            .set_title("选择接收保存目录")
-            .blocking_pick_folder()
-    })
-    .await
-    .map_err(|e| format!("打开目录选择器失败: {e}"))?;
-
-    let Some(fp) = picked else {
-        return Ok(None);
-    };
-    let dir = fp
-        .into_path()
-        .map_err(|e| format!("无效的保存目录路径: {e}"))?;
-    let dir_str = dir.to_string_lossy().to_string();
-    state
-        .engine
-        .set_receive_dir(dir)
-        .map_err(|e| e.to_string())?;
-    Ok(Some(dir_str))
-}
-
-#[tauri::command]
-async fn pick_save_as_dir(app: tauri::AppHandle) -> Result<Option<String>, String> {
-    let picked = tokio::task::spawn_blocking(move || {
-        app.dialog()
-            .file()
-            .set_title("选择本次文件另存为目录")
-            .blocking_pick_folder()
-    })
-    .await
-    .map_err(|e| format!("打开另存为目录选择器失败: {e}"))?;
-
-    let Some(fp) = picked else {
-        return Ok(None);
-    };
-    let dir = fp.into_path().map_err(|e| format!("无效的目录路径: {e}"))?;
-    Ok(Some(dir.to_string_lossy().to_string()))
-}
-
-#[tauri::command]
-fn set_visibility(state: State<'_, DesktopState>, mode: String) -> Result<(), String> {
-    let parsed = VisibilityMode::parse(&mode).ok_or_else(|| format!("无效可见性模式: {mode}"))?;
-    state.engine.set_visibility(parsed);
-    refresh_windows_ble_beacon(&state.radio, &state.engine);
-    Ok(())
-}
-
-#[tauri::command]
-fn set_nickname(state: State<'_, DesktopState>, nickname: String) {
-    state.engine.set_nickname(nickname);
-    refresh_windows_ble_beacon(&state.radio, &state.engine);
-}
-
-#[tauri::command]
-fn set_receive_dir(state: State<'_, DesktopState>, path: String) -> Result<u64, String> {
-    state
-        .engine
-        .set_receive_dir(PathBuf::from(path))
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn submit_pairing_pin(
-    state: State<'_, DesktopState>,
-    session_id: String,
-    pin: String,
-    trust_long_term: bool,
-) -> Result<(), String> {
-    if session_id.starts_with("ble-") {
-        return submit_windows_ble_pin(
-            state.radio.clone(),
-            state.engine.clone(),
-            &session_id,
-            &pin,
-            trust_long_term,
-        );
-    }
-    state
-        .engine
-        .submit_pairing_pin(&session_id, &pin, trust_long_term)
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn reject_pairing(state: State<'_, DesktopState>, session_id: String) {
-    if session_id.starts_with("ble-") {
-        reject_windows_ble_pairing(&state.radio, &state.engine, &session_id);
-    } else {
-        state.engine.reject_pairing(&session_id);
-    }
-}
-
-#[tauri::command]
-fn cancel_outbound_pairing(state: State<'_, DesktopState>) {
-    state.engine.cancel_outbound_pairing();
-    state.engine.stop_direct_pull_watcher();
-    state.radio.lock().unwrap().close_session_network();
-    refresh_windows_ble_beacon(&state.radio, &state.engine);
-}
-
-#[tauri::command]
-fn decide_incoming_transfer(
-    state: State<'_, DesktopState>,
-    request_id: String,
-    accept: bool,
-    save_dir: Option<String>,
-) {
-    state.engine.decide_incoming_transfer_with_dir(
-        &request_id,
-        accept,
-        save_dir.filter(|s| !s.trim().is_empty()).map(PathBuf::from),
-    );
-}
-
-#[tauri::command]
-fn set_peer_auto_accept(
-    state: State<'_, DesktopState>,
-    fingerprint: String,
-    auto_accept: bool,
-    default_save_dir: Option<String>,
-) -> Result<(), String> {
-    state
-        .engine
-        .set_peer_auto_accept(&fingerprint, auto_accept, default_save_dir.as_deref())
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn revoke_peer(state: State<'_, DesktopState>, fingerprint: String) -> Result<bool, String> {
-    state
-        .engine
-        .revoke_peer(&fingerprint)
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn send_paths_to_device(
-    state: State<'_, DesktopState>,
-    host: String,
-    port: u16,
-    target_nickname: String,
-    trusted_fp: Option<String>,
-    paths: Vec<String>,
-    trust_long_term: bool,
-) -> Result<String, String> {
-    let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    let res = state
-        .engine
-        .start_send_paths(
-            host.clone(),
-            port,
-            target_nickname.clone(),
-            trusted_fp.clone(),
-            path_bufs,
-            trust_long_term,
-        )
-        .map_err(|e| e.to_string())?;
-    // Move LAN peer into「已连接设备」list once a transfer is established so it is deduplicated cleanly.
-    {
-        let mut r = state.radio.lock().unwrap();
-        let already_direct = r
-            .ui_status
-            .connected_peers
-            .iter()
-            .any(|p| p.transport == "direct_wifi" && p.host == host && p.port == port);
-        if !already_direct {
-            r.upsert_connected_peer(ConnectedPeerInfo {
-                peer_fingerprint: trusted_fp.unwrap_or_else(|| format!("lan:{host}:{port}")),
-                nickname: target_nickname,
-                transport: "lan".into(),
-                host,
-                port,
-                ssid: String::new(),
-                ble_address: None,
-            });
-        }
-    }
-    Ok(res)
-}
-
-#[tauri::command]
-fn cancel_transfer(state: State<'_, DesktopState>, transfer_id: String) {
-    state.engine.cancel_transfer(&transfer_id);
-}
-
-fn default_data_dir() -> PathBuf {
+fn data_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_DATA_HOME"))
         .map(PathBuf::from)
@@ -365,123 +48,207 @@ fn default_data_dir() -> PathBuf {
         .join("ZTransfer")
 }
 
-fn default_downloads_dir(data_dir: &std::path::Path) -> PathBuf {
+fn downloads_dir(data: &std::path::Path) -> PathBuf {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
-        .map(|h| PathBuf::from(h).join("Downloads").join("ZTransfer"))
-        .unwrap_or_else(|| data_dir.join("Downloads"))
+        .map(|p| PathBuf::from(p).join("Downloads").join("ZTransfer"))
+        .unwrap_or_else(|| data.join("Downloads"))
 }
 
-fn default_device_nickname() -> String {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "我的 Windows 电脑".to_string())
+fn window_event(window: &tauri::Window, event: &WindowEvent) {
+    if let WindowEvent::DragDrop(event) = event {
+        let state = window.state::<DesktopState>();
+        let mut selection = state.selection.lock().unwrap();
+        match event {
+            DragDropEvent::Enter { .. } => selection.hover = true,
+            DragDropEvent::Leave => selection.hover = false,
+            DragDropEvent::Drop { paths, .. } => selection.drop_paths(paths),
+            _ => {}
+        }
+    }
+}
+
+fn startup_hint(problem: &str) -> &'static str {
+    if problem.contains("[step=sqlite]") {
+        "无法打开任务记录，请确认磁盘空间充足且数据目录可写，再重启应用。请保留原有数据。"
+    } else if problem.contains("[step=identity]") {
+        "无法读取设备身份，请检查数据目录权限或恢复备份，再重启应用。"
+    } else if problem.contains("[step=mkdir_recv]") {
+        "无法创建接收目录，请检查下载目录是否可写，再重启应用。"
+    } else {
+        "无法启动传输服务，请检查网络和本地存储权限后重启应用。"
+    }
 }
 
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
         )
         .init();
-
-    let data_dir = default_data_dir();
-    let receive_dir = default_downloads_dir(&data_dir);
-    let nickname = default_device_nickname();
-
+    let probe = std::env::args_os().any(|arg| arg == "--self-check");
+    let (data, downloads) = if probe {
+        let root = data_dir().join("Diagnostics");
+        (root.join("data"), root.join("inbox"))
+    } else {
+        let data = data_dir();
+        let downloads = downloads_dir(&data);
+        (data, downloads)
+    };
+    // Recover paused jobs and rotate temporary credentials only after
+    // acquiring exclusive ownership of this desktop profile.
+    let (profile, mut startup_error) = match profile::Profile::acquire(&data) {
+        Ok(Some(owner)) => (Some(Arc::new(Mutex::new(owner))), None),
+        Ok(None) if probe => {
+            eprintln!("ZTransfer self-check: diagnostics profile busy");
+            std::process::exit(4);
+        }
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(%error, "desktop profile unavailable");
+            (
+                None,
+                Some(String::from(
+                    "无法打开应用数据目录，请检查磁盘空间和读写权限后重启应用。",
+                )),
+            )
+        }
+    };
+    let (ready, reported) = std::sync::mpsc::sync_channel(1);
+    let nickname = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "我的 Windows 电脑".into());
+    let port = if probe || std::env::args_os().any(|arg| arg == "--local-only") {
+        0
+    } else {
+        DEFAULT_DISCOVERY_PORT
+    };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .expect("failed to build Tokio runtime");
-
-    let engine = Arc::new(
-        rt.block_on(ZTransferEngine::start(
-            data_dir,
-            receive_dir,
-            nickname,
-            DEFAULT_DISCOVERY_PORT,
-        ))
-        .expect("failed to start ZTransferEngine"),
-    );
-
-    let radio = Arc::new(Mutex::new(WindowsRadioController::default()));
-    WindowsRadioController::start_ble_services(radio.clone(), engine.clone());
-
-    // Keep runtime alive for background server, discovery, and transfer tasks.
-    let _rt_guard = rt.enter();
-    std::mem::forget(rt);
-
-    tauri::Builder::default()
+        .expect("启动后台服务失败");
+    tauri::async_runtime::set(rt.handle().clone());
+    let engine = profile.as_ref().and_then(|_| {
+        match rt.block_on(ZTransferEngine::start(data, downloads, nickname, port)) {
+            Ok(engine) => Some(Arc::new(engine)),
+            Err(error) => {
+                tracing::warn!(%error, "engine initialization failed");
+                startup_error = Some(startup_hint(&error.to_string()).to_owned());
+                None
+            }
+        }
+    });
+    if probe && engine.is_none() {
+        eprintln!("ZTransfer self-check: startup failed");
+        std::process::exit(2);
+    }
+    let guard = rt.enter();
+    let wireless = hotspot::Controller::new(port != 0);
+    let app = tauri::Builder::default()
+        .manage(wireless.clone())
         .plugin(tauri_plugin_dialog::init())
         .manage(DesktopState {
-            engine,
-            radio,
-            dropped_paths: Mutex::new(Vec::new()),
-            drag_hover: Mutex::new(false),
+            engine: engine.as_ref().map(Arc::downgrade).unwrap_or_default(),
+            startup_error,
+            selection: Mutex::default(),
+            ready: probe.then_some(ready),
         })
-        .on_window_event(|window, event| match event {
-            WindowEvent::DragDrop(drag_event) => {
-                let state = window.state::<DesktopState>();
-                match drag_event {
-                    DragDropEvent::Enter { .. } => {
-                        *state.drag_hover.lock().unwrap() = true;
-                        let _ = window.emit("ztransfer-drag-hover", true);
+        .on_window_event(window_event)
+        .invoke_handler(tauri::generate_handler![
+            commands::get_state,
+            commands::client_ready,
+            commands::set_visibility,
+            commands::set_nickname,
+            commands::revoke_peer,
+            commands::set_peer_auto_accept,
+            commands::disconnect_peer,
+            hotspot::start_hotspot,
+            hotspot::scan_phone_hotspot,
+            hotspot::join_hotspot,
+            hotspot::hotspot_password,
+            hotspot::current_hotspot,
+            hotspot::hotspot_status,
+            hotspot::answer_hotspot_client,
+            hotspot::hotspot_lan_code,
+            hotspot::stop_hotspot,
+            commands::generate_qr_pairing,
+            commands::revoke_qr_pairing,
+            commands::connect_via_qr,
+            commands::submit_pairing_pin,
+            commands::reject_pairing,
+            commands::cancel_outbound_pairing,
+            commands::decide_incoming_transfer,
+            commands::send_paths_to_device,
+            commands::pause_transfer,
+            commands::resume_transfer,
+            commands::cancel_transfer,
+            commands::discard_transfer,
+            commands::clear_history,
+            selection::drain_drag_state,
+            selection::forget_paths,
+            selection::pick_files,
+            selection::pick_folders,
+            selection::pick_receive_dir,
+            selection::open_received_folder
+        ])
+        .build(tauri::generate_context!())
+        .expect("启动 ZTransfer 窗口失败");
+    if probe {
+        // Exercise the packaged assets and native IPC with an isolated,
+        // loopback-only profile. No input, screenshots or WebView injection.
+        let handle = app.handle().clone();
+        std::thread::spawn(move || {
+            let success = reported.recv_timeout(Duration::from_secs(18)).is_ok();
+            if success {
+                eprintln!("ZTransfer self-check: startup, state and UI ready");
+            } else {
+                eprintln!("ZTransfer self-check: webview did not report a rendered state");
+            }
+            handle.exit(if success { 0 } else { 2 });
+        });
+    }
+    let focus_task = profile.as_ref().filter(|_| !probe).map(|lease| {
+        let handle = app.handle().clone();
+        let lease = lease.clone();
+        rt.spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(650)).await;
+                let should_focus = lease.lock().is_ok_and(|mut owner| owner.requested());
+                if should_focus {
+                    if let Some(window) = handle.get_webview_window("main") {
+                        let _ = window.unminimize();
+                        let _ = window.set_focus();
                     }
-                    DragDropEvent::Leave => {
-                        *state.drag_hover.lock().unwrap() = false;
-                        let _ = window.emit("ztransfer-drag-hover", false);
-                    }
-                    DragDropEvent::Drop { paths, .. } => {
-                        *state.drag_hover.lock().unwrap() = false;
-                        let str_paths: Vec<String> = paths
-                            .iter()
-                            .map(|p| p.to_string_lossy().to_string())
-                            .collect();
-                        if !str_paths.is_empty() {
-                            state
-                                .dropped_paths
-                                .lock()
-                                .unwrap()
-                                .extend(str_paths.iter().cloned());
-                            let _ = window.emit("ztransfer-drag-drop", &str_paths);
-                        }
-                        let _ = window.emit("ztransfer-drag-hover", false);
-                    }
-                    _ => {}
                 }
             }
-            WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed => {
-                let state = window.state::<DesktopState>();
-                state.engine.stop_direct_pull_watcher();
-                state.radio.lock().unwrap().close_session_network();
-            }
-            _ => {}
         })
-        .invoke_handler(tauri::generate_handler![
-            get_state,
-            get_direct_link_status,
-            close_direct_link,
-            disconnect_connected_peer,
-            send_paths_via_ble,
-            send_paths_via_ble_queue,
-            drain_drag_state,
-            pick_files,
-            pick_folders,
-            pick_receive_dir,
-            pick_save_as_dir,
-            set_visibility,
-            set_nickname,
-            set_receive_dir,
-            submit_pairing_pin,
-            reject_pairing,
-            cancel_outbound_pairing,
-            decide_incoming_transfer,
-            set_peer_auto_accept,
-            revoke_peer,
-            send_paths_to_device,
-            cancel_transfer,
-        ])
-        .run(tauri::generate_context!())
-        .expect("error running ZTransfer Windows application");
+    });
+    let mut code = app.run_return(|_, _| {});
+    wireless.close();
+    if let Some(task) = focus_task {
+        task.abort();
+    }
+    drop(guard);
+    if let Some(engine) = engine {
+        // Let short in-flight snapshot / QR jobs release their strong references.
+        let until = std::time::Instant::now() + Duration::from_millis(850);
+        while Arc::strong_count(&engine) > 1 && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        if let Ok(engine) = Arc::try_unwrap(engine) {
+            rt.block_on(engine.shutdown());
+            if probe {
+                eprintln!("ZTransfer self-check: engine shut down");
+            }
+        } else if probe {
+            code = 3;
+            eprintln!("ZTransfer self-check: pending command at shutdown");
+        }
+    }
+    rt.shutdown_timeout(Duration::from_secs(4));
+    drop(profile);
+    if code != 0 {
+        std::process::exit(code)
+    }
 }

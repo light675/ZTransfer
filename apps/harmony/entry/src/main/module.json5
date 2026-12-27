@@ -62,24 +62,16 @@
     ],
     "requestPermissions": [
       {
-        "name": "ohos.permission.ACCESS_BLUETOOTH",
-        "reason": "$string:perm_bluetooth_reason",
-        "usedScene": {
-          "abilities": ["EntryAbility"],
-          "when": "inuse"
-        }
+        "name": "ohos.permission.INTERNET"
       },
       {
-        "name": "ohos.permission.INTERNET"
+        "name": "ohos.permission.GET_NETWORK_INFO"
       },
       {
         "name": "ohos.permission.GET_WIFI_INFO"
       },
       {
         "name": "ohos.permission.SET_WIFI_INFO"
-      },
-      {
-        "name": "ohos.permission.GET_NETWORK_INFO"
       }
     ]
   }

@@ -1,17 +1,10 @@
 // Copyright 2026 ZTransfer Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-/**
- * HarmonyOS NEXT smart storage router (Option A):
- * - Non-media files AND folder transfers (including images inside folders) are preserved
- *   verbatim in the system File Manager public Download folder (`Download/<bundleName>/`)
- *   via `DocumentViewPicker(DocumentPickerMode.DOWNLOAD)` (zero restricted permissions).
- * - Standalone received images & videos (top-level files without folder prefix) are saved
- *   to the system Gallery under the automatic `ZTransfer` source album via
- *   `photoAccessHelper.showAssetsCreationDialog` (batch prompt) or `SaveButton` (zero-dialog),
- *   streaming in bounded 1 MiB chunks so large 4K videos never spike memory.
- */
-
+// Receive exactly once. Exporting a copy to Files or Gallery is always
+// explicit, and never deletes the verified inbox item.
+import { BusinessError } from '@kit.BasicServicesKit';
+import { ioIssue } from './IoIssue';
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
@@ -99,127 +92,61 @@ export async function acquirePublicDownloadDir(
   return rootPath;
 }
 
-async function writeAllToFd(fd: number, buf: ArrayBuffer, offset: number, length: number): Promise<void> {
-  let written = 0;
-  while (written < length) {
-    const slice = written === 0 ? buf : buf.slice(written, length);
-    const n = await fs.write(fd, slice, { offset: offset + written, length: length - written });
-    if (n <= 0) {
-      throw new Error(`写入相册文件失败：短写中断 (${written}/${length})`);
-    }
-    written += n;
-  }
-}
-
 async function streamCopyPathToUri(srcPath: string, destUri: string): Promise<void> {
-  const srcStat = await fs.stat(srcPath);
-  const expectedSize = srcStat.size;
-  const src = await fs.open(srcPath, fs.OpenMode.READ_ONLY);
-  const dst = await fs.open(destUri, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
-  let totalWritten = 0;
   try {
-    const buf = new ArrayBuffer(1024 * 1024);
-    while (true) {
-      const n = await fs.read(src.fd, buf, { offset: totalWritten, length: buf.byteLength });
-      if (n <= 0) {
-        break;
+    const src = await fs.open(srcPath, fs.OpenMode.READ_ONLY);
+    try {
+      const expected = await fs.stat(src.fd);
+      const dst = await fs.open(destUri, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE);
+      try {
+        const current = await fs.stat(dst.fd);
+        if (expected.ino === current.ino || new fileUri.FileUri(destUri).path === srcPath) {
+          throw new Error('请选用不同的保存位置');
+        }
+        await fs.copyFile(src.fd, dst.fd);
+        await fs.fsync(dst.fd);
+        const saved = await fs.stat(dst.fd);
+        if (saved.size !== expected.size) {
+          throw new Error('副本大小不一致，原文件已保留');
+        }
+      } finally {
+        await fs.close(dst);
       }
-      await writeAllToFd(dst.fd, buf, totalWritten, n);
-      totalWritten += n;
+    } finally {
+      await fs.close(src);
     }
-    await fs.fsync(dst.fd);
-    if (totalWritten !== expectedSize) {
-      throw new Error(`相册文件写入不完整 (${totalWritten}/${expectedSize} 字节)，已保留原文件`);
-    }
-  } finally {
-    await fs.close(src);
-    await fs.close(dst);
+  } catch (error) {
+    throw ioIssue(error as BusinessError, "保存副本失败，原文件已保留");
   }
 }
 
-/**
- * Batch-save newly received standalone images/videos into HarmonyOS system Gallery
- * (automatically grouped into Gallery -> 来源相册 -> ZTransfer) using `showAssetsCreationDialog`.
- * Removes the staging/download duplicate ONLY after verified full write.
- */
-export async function saveStandaloneMediaBatchViaDialog(
-  context: common.UIAbilityContext,
-  items: PendingMediaItem[]
-): Promise<string[]> {
-  if (items.length === 0) {
-    return [];
+export async function exportToFiles(context: common.UIAbilityContext, path: string): Promise<boolean> {
+  const options = new picker.DocumentSaveOptions();
+  options.newFileNames = [path.substring(path.lastIndexOf('/') + 1)];
+  const destinations = await new picker.DocumentViewPicker(context).save(options);
+  if (!destinations || destinations.length !== 1) {
+    return false;
   }
-  const srcUris: string[] = [];
-  const configs: photoAccessHelper.PhotoCreationConfig[] = [];
-  const validItems: PendingMediaItem[] = [];
-
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i];
-    try {
-      if (!fs.accessSync(item.localPath)) {
-        continue;
-      }
-    } catch {
-      continue;
-    }
-    validItems.push(item);
-    srcUris.push(fileUri.getUriFromPath(item.localPath));
-    const cfg: photoAccessHelper.PhotoCreationConfig = {
-      title: item.media.title,
-      fileNameExtension: item.media.extension,
-      photoType: item.media.photoType,
-      subtype: photoAccessHelper.PhotoSubtype.DEFAULT
-    };
-    configs.push(cfg);
-  }
-
-  if (validItems.length === 0) {
-    return [];
-  }
-
-  const helper = photoAccessHelper.getPhotoAccessHelper(context);
-  const destUris = await helper.showAssetsCreationDialog(srcUris, configs);
-  const savedIds: string[] = [];
-
-  for (let i = 0; i < validItems.length && i < destUris.length; i++) {
-    const destUri = destUris[i];
-    if (!destUri || destUri.length === 0) {
-      continue;
-    }
-    const item = validItems[i];
-    await streamCopyPathToUri(item.localPath, destUri);
-    savedIds.push(item.transferId);
-    // Clean up redundant non-gallery copy so standalone media lives cleanly in Gallery -> ZTransfer.
-    try {
-      await fs.unlink(item.localPath);
-    } catch {
-      // Non-fatal if already moved or locked.
-    }
-  }
-  return savedIds;
+  await streamCopyPathToUri(path, destinations[0]);
+  return true;
 }
 
-/**
- * Save a single standalone image/video inside a HarmonyOS `SaveButton` click callback
- * (zero-dialog 10-second temporary Gallery grant).
- */
 export async function saveSingleMediaViaSaveButton(
   context: common.UIAbilityContext,
   item: PendingMediaItem
 ): Promise<boolean> {
-  const helper = photoAccessHelper.getPhotoAccessHelper(context);
-  const options: photoAccessHelper.CreateOptions = {
-    title: item.media.title
-  };
-  const destUri = await helper.createAsset(item.media.photoType, item.media.extension, options);
-  if (!destUri || destUri.length === 0) {
-    return false;
-  }
-  await streamCopyPathToUri(item.localPath, destUri);
   try {
-    await fs.unlink(item.localPath);
-  } catch {
-    // Non-fatal
+    const helper = photoAccessHelper.getPhotoAccessHelper(context);
+    const options: photoAccessHelper.CreateOptions = {
+      title: item.media.title
+    };
+    const destUri = await helper.createAsset(item.media.photoType, item.media.extension, options);
+    if (!destUri || destUri.length === 0) {
+      return false;
+    }
+    await streamCopyPathToUri(item.localPath, destUri);
+    return true;
+  } catch (error) {
+    throw ioIssue(error as BusinessError, "保存到相册失败，原文件已保留");
   }
-  return true;
 }

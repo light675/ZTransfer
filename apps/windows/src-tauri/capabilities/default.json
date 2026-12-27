@@ -1,11 +1,10 @@
 {
   "identifier": "default",
-  "description": "Default capability for the ZTransfer main window granting core IPC, events, and native dialog permissions",
+  "description": "Default capability for the ZTransfer main window granting core IPC and events",
   "windows": [
     "main"
   ],
   "permissions": [
-    "core:default",
-    "dialog:default"
+    "core:default"
   ]
 }

@@ -165,6 +165,9 @@ pub struct PairPollResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairFinishRequest {
     pub confirm_a_hex: String,
+    /// Legacy requests lack this field and cannot grant long-term trust.
+    #[serde(default)]
+    pub trust_long_term: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -315,12 +318,34 @@ pub struct CompletedResponderPairing {
 /// Thread-safe in-memory manager for active responder-side 6-digit PIN pairing sessions.
 #[derive(Clone, Default)]
 pub struct PairingManager {
+    hidden: Arc<std::sync::atomic::AtomicBool>,
     sessions: Arc<Mutex<HashMap<String, ResponderPakeEntry>>>,
 }
 
 impl PairingManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Changing to a restricted visibility mode dismisses any unfinished
+    /// PIN prompts. A QR offer remains an explicit, separate user decision.
+    pub(crate) fn accept_new_pins(&self, allow: bool) {
+        use std::sync::atomic::Ordering;
+        let mut map = self.sessions.lock().expect("pairing mutex poisoned");
+        self.hidden.store(!allow, Ordering::Release);
+        if !allow {
+            for item in map.values_mut() {
+                if matches!(
+                    item.state,
+                    PairSessionState::PendingUserPin | PairSessionState::PinSubmitted
+                ) {
+                    item.state = PairSessionState::Rejected;
+                    item.derived_secret = None;
+                    item.expected_confirm_a = None;
+                    item.confirm_b = None;
+                }
+            }
+        }
     }
 
     /// Register a new incoming pairing request from an authenticated TLS socket fingerprint.
@@ -330,10 +355,17 @@ impl PairingManager {
         observed_initiator_fp: String,
     ) -> Result<PairSessionState> {
         let now = now_unix_secs();
-        let expires_at = req
-            .expires_at_unix
-            .min(now + PAIRING_PIN_TTL_SECS)
-            .max(now + 10);
+        if req.expires_at_unix <= now {
+            return Err(CoreError::AuthInvalidOrExpired(
+                "配对请求已过期，请核对两端时间".into(),
+            ));
+        }
+        let expires_at = req.expires_at_unix.min(now + PAIRING_PIN_TTL_SECS);
+        if req.preview.summary.chars().count() > 512
+            || req.preview.summary.contains(['\n', '\r', '\0'])
+        {
+            return Err(CoreError::InvalidState("文件预览格式有误".into()));
+        }
         let msg_a = hex::decode(&req.pake_msg_a_hex)
             .map_err(|e| CoreError::AuthInvalidOrExpired(format!("invalid msg_a hex: {e}")))?;
         if msg_a.is_empty() || msg_a.len() > 128 {
@@ -343,15 +375,45 @@ impl PairingManager {
         }
 
         let mut map = self.sessions.lock().expect("pairing mutex poisoned");
+        if self.hidden.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(CoreError::TransferRejected(
+                "对方未开放配对，请使用对方提供的二维码".into(),
+            ));
+        }
         // Evict stale expired sessions to prevent unbounded memory growth.
         map.retain(|_, v| now <= v.expires_at_unix + 60);
 
+        let mut pending = map.values().filter(|other| {
+            other.expires_at_unix > now
+                && matches!(
+                    other.state,
+                    PairSessionState::PendingUserPin | PairSessionState::PinSubmitted
+                )
+        });
+        if pending.clone().take(5).count() >= 4
+            || pending.any(|other| other.initiator_fp == observed_initiator_fp)
+        {
+            return Err(CoreError::InvalidState(
+                "已有待处理的配对请求，请稍后再试".into(),
+            ));
+        }
+        if map.contains_key(&req.session_id)
+            || map.len() >= 128
+            || req.session_id.is_empty()
+            || req.session_id.len() > 128
+            || !req
+                .session_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(CoreError::InvalidState("无效、重复或过多的配对请求".into()));
+        }
         map.insert(
             req.session_id.clone(),
             ResponderPakeEntry {
                 session_id: req.session_id,
                 initiator_fp: observed_initiator_fp,
-                initiator_nickname: req.initiator_nickname,
+                initiator_nickname: crate::discovery::device_name(&req.initiator_nickname),
                 msg_a,
                 preview: req.preview,
                 expires_at_unix: expires_at,
@@ -372,7 +434,12 @@ impl PairingManager {
         let mut map = self.sessions.lock().expect("pairing mutex poisoned");
         let mut out = Vec::new();
         for entry in map.values_mut() {
-            if now > entry.expires_at_unix && entry.state == PairSessionState::PendingUserPin {
+            if now >= entry.expires_at_unix
+                && matches!(
+                    entry.state,
+                    PairSessionState::PendingUserPin | PairSessionState::PinSubmitted
+                )
+            {
                 entry.state = PairSessionState::Expired;
             }
             if matches!(
@@ -407,7 +474,7 @@ impl PairingManager {
         let entry = map
             .get_mut(session_id)
             .ok_or_else(|| CoreError::TransferNotFound(format!("pairing session {session_id}")))?;
-        if now > entry.expires_at_unix {
+        if now >= entry.expires_at_unix {
             entry.state = PairSessionState::Expired;
             return Err(CoreError::AuthInvalidOrExpired("配对码已过期".into()));
         }
@@ -420,6 +487,12 @@ impl PairingManager {
             ));
         }
 
+        if !matches!(
+            entry.state,
+            PairSessionState::PendingUserPin | PairSessionState::PinSubmitted
+        ) {
+            return Err(CoreError::InvalidState("配对已经结束".into()));
+        }
         let (state_b, msg_b) = Spake2::<Ed25519Group>::start_b(
             &Password::new(pin.as_bytes()),
             &Identity::new(PAKE_ID_INITIATOR),
@@ -463,10 +536,30 @@ impl PairingManager {
         Ok(())
     }
 
+    pub(crate) fn cancel_by_initiator(&self, id: &str, peer: &str) -> Result<()> {
+        let mut sessions = self.sessions.lock().unwrap();
+        let Some(entry) = sessions.get(id) else {
+            return Ok(());
+        };
+        if entry.initiator_fp != peer {
+            return Err(CoreError::AuthInvalidOrExpired("配对所属设备不符".into()));
+        }
+        if entry.state != PairSessionState::Completed {
+            sessions.remove(id);
+        }
+        Ok(())
+    }
+
     /// Receiver UI declines the pairing request.
     pub fn reject_pairing(&self, session_id: &str) {
         let mut map = self.sessions.lock().expect("pairing mutex poisoned");
         if let Some(entry) = map.get_mut(session_id) {
+            if entry.state == PairSessionState::Completed {
+                return;
+            }
+            entry.derived_secret = None;
+            entry.expected_confirm_a = None;
+            entry.confirm_b = None;
             entry.state = PairSessionState::Rejected;
         }
     }
@@ -508,7 +601,7 @@ impl PairingManager {
                 "pairing session belongs to a different peer".into(),
             ));
         }
-        if now > entry.expires_at_unix && entry.state != PairSessionState::Completed {
+        if now >= entry.expires_at_unix && entry.state != PairSessionState::Completed {
             entry.state = PairSessionState::Expired;
         }
         Ok(PairPollResponse {
@@ -543,7 +636,7 @@ impl PairingManager {
                 "pairing session belongs to a different peer".into(),
             ));
         }
-        if now > entry.expires_at_unix {
+        if now >= entry.expires_at_unix {
             entry.state = PairSessionState::Expired;
             return Err(CoreError::AuthInvalidOrExpired("配对码已过期".into()));
         }
@@ -556,6 +649,11 @@ impl PairingManager {
             ));
         }
 
+        if entry.state != PairSessionState::PinSubmitted {
+            return Err(CoreError::InvalidState(
+                "配对请求已取消或未提交配对码".into(),
+            ));
+        }
         let expected = entry
             .expected_confirm_a
             .ok_or_else(|| CoreError::InvalidState("responder has not submitted PIN yet".into()))?;

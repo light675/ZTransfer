@@ -200,6 +200,23 @@ impl FileManifest {
     }
 }
 
+/// Streaming digest keeps the extra wire cost constant as the file grows.
+pub(crate) struct ResumeDigest(Sha256);
+impl ResumeDigest {
+    pub(crate) fn new() -> Self {
+        let mut hash = Sha256::new();
+        hash.update(b"ztransfer/committed-chunks/v1\0");
+        Self(hash)
+    }
+    pub(crate) fn append(&mut self, index: u64, sha_hex: &str) {
+        self.0.update(index.to_le_bytes());
+        self.0.update(sha_hex.as_bytes());
+    }
+    pub(crate) fn finish(self) -> String {
+        hex::encode(self.0.finalize())
+    }
+}
+
 /// Digest of a committed chunk returned for resume source-file verification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChunkDigest {
@@ -216,6 +233,8 @@ pub struct HealthResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProposeTransferRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
     pub protocol_version: u8,
     pub transfer_id: String,
     pub direction: TransferDirection,
@@ -226,6 +245,10 @@ pub struct ProposeTransferRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProposeTransferResponse {
+    /// Summary of every durable (index, digest) pair in ascending order.
+    /// The existing samples are retained for v1 interoperability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_set_sha256: Option<String>,
     pub accepted: bool,
     pub transfer_id: String,
     pub status: TransferStatus,
@@ -283,6 +306,16 @@ pub struct CancelRequest {
     pub discard_partial: bool,
 }
 
+// Keep the public v1 cancel body usable unchanged. Older receivers ignore
+// this optional hint and pause. A reason never authorizes removal of bytes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct StopRequest {
+    #[serde(flatten)]
+    pub cancel: CancelRequest,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_changed: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CancelResponse {
     pub transfer_id: String,
@@ -333,6 +366,8 @@ pub struct CompletePullResponse {
 /// Propose a multi-file / folder batch transfer (preserving directory trees & empty dirs).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProposeBatchRequest {
+    #[serde(default)]
+    pub plan: Option<crate::batch::BatchPlan>,
     pub protocol_version: u8,
     pub batch_id: String,
     pub top_level_folder: Option<String>,
@@ -346,6 +381,8 @@ pub struct ProposeBatchRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProposeBatchResponse {
+    #[serde(default)]
+    pub committed_bundle_hashes: Vec<String>,
     pub accepted: bool,
     pub batch_id: String,
     pub resolved_root_folder: Option<String>,
@@ -360,4 +397,36 @@ pub struct BundleAckResponse {
     pub bundle_index: u64,
     pub files_committed: usize,
     pub already_committed: bool,
+}
+
+#[cfg(test)]
+mod stop_compatibility {
+    use super::*;
+
+    #[test]
+    fn v1_pauses_on_change_and_never_discards_data() {
+        for discard_partial in [false, true] {
+            let original = serde_json::to_vec(&CancelRequest { discard_partial }).unwrap();
+            let parsed: StopRequest = serde_json::from_slice(&original).unwrap();
+            assert!(!parsed.source_changed);
+            assert_eq!(serde_json::to_vec(&parsed).unwrap(), original);
+        }
+        let bytes = serde_json::to_vec(&StopRequest {
+            cancel: CancelRequest {
+                discard_partial: false,
+            },
+            source_changed: true,
+        })
+        .unwrap();
+        assert!(
+            !serde_json::from_slice::<CancelRequest>(&bytes)
+                .unwrap()
+                .discard_partial
+        );
+        assert!(
+            serde_json::from_slice::<StopRequest>(&bytes)
+                .unwrap()
+                .source_changed
+        );
+    }
 }

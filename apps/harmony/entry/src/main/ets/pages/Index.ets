@@ -2,1045 +2,975 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { common } from '@kit.AbilityKit';
+import { BusinessError } from '@kit.BasicServicesKit';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+import { decodeHotspot, HOTSPOT_PREFIX, HotspotInvite, matchingPc } from '../model/HotspotInvite';
+import { HotspotSession, HotspotView, emptyHotspot } from '../model/HotspotSession';
+import { ResumeCard } from '../components/ResumeCard';
+import { ConnectCard } from '../components/ConnectCard';
+import { Composer } from '../components/Composer';
 import { DeviceListsPanel } from '../components/DeviceListsPanel';
-import { pickFilesToSend, PickedFile } from '../storage/FilePicker';
-import {
-  acquirePublicDownloadDir,
-  classifyStandaloneMedia,
-  PendingMediaItem,
-  saveSingleMediaViaSaveButton,
-  saveStandaloneMediaBatchViaDialog
-} from '../storage/StorageRouter';
-import { BleSendQueue } from '../network/BleSendQueue';
-import {
-  ActiveDirectNetworkStatus,
-  ConnectedPeerView,
-  DirectLinkManager
-} from '../network/DirectLinkManager';
-import {
-  ActiveOutboundPin,
-  BleDiscoveredPeer,
-  DiscoveredDevice,
-  EngineStateSnapshot,
-  LiveTransferView,
-  NativeZTransferBridge,
-  PendingIncomingTransferView,
-  PendingPairingView,
-  resolveUrisToSendablePaths,
-  TrustedPeerView,
-  VisibilityMode
-} from '../network/NativeBridge';
+import { TransferPanel } from '../components/TransferPanel';
+import { ConsentPanel } from '../components/ConsentPanel';
+import { SettingsPanel } from '../components/SettingsPanel';
+import { InboxPanel } from '../components/InboxPanel';
+import { SnapshotPoller } from '../model/SnapshotPoller';
+import { TransferScreen, transferring } from '../model/TransferScreen';
+import { componentIssue } from '../model/BuildInfo';
+import { AppClient, emptyState } from '../model/AppClient';
+import { byteSize, deviceRows, DeviceRow, friendlyError, isActive, remaining, resumeRow, visibilityText } from '../model/Presentation';
+import { EngineStateSnapshot, LiveTransferView, QrOffer, TrustedPeerView, VisibilityMode } from '../network/NativeBridge';
+import { Preparation } from '../storage/Preparation';
+import { describeUris, PickedFile, pickFilesToSend, pickMediaToSend } from '../storage/FilePicker';
 
 @Entry
 @Component
 struct Index {
-  @StorageLink('sharedFileUris') @Watch('onSharedUrisUpdated') sharedFileUris: string[] = [];
-
-  @State nickname: string = '我的鸿蒙手机';
-  @State visibilityMode: VisibilityMode = 'everyone';
-  @State nearbyDevices: DiscoveredDevice[] = [];
-  @State blePeers: BleDiscoveredPeer[] = [];
-  @State trustedPeers: TrustedPeerView[] = [];
-  @State pendingPairings: PendingPairingView[] = [];
-  @State pendingIncoming: PendingIncomingTransferView[] = [];
-  @State activeOutboundPin: ActiveOutboundPin | undefined = undefined;
-  @State transfers: LiveTransferView[] = [];
-  @State selectedFiles: PickedFile[] = [];
-  @State trustAfterPair: boolean = true;
-  @State pinInput: string = '';
-  @State pinTrustLongTerm: boolean = true;
-  @State showTrustedPanel: boolean = false;
-  @State publicDownloadReady: boolean = false;
-  @State receiveDirLabel: string = '正在初始化存储目录...';
-  @State directNetStatus: ActiveDirectNetworkStatus = {
-    active: false,
-    role: 'none',
-    ssid: '',
-    peerNickname: '',
-    detail: '',
-    bleDiag: '蓝牙初始化中...',
-    connectedPeers: []
-  };
-  @State bleQueueStatus: string = '';
-  @State savedGalleryIds: string[] = [];
+  @StorageLink('sharedFileUris') @Watch('onShare') sharedFileUris: string[] = [];
+  @State snap: EngineStateSnapshot = emptyState();
+  @State devices: DeviceRow[] = [];
+  @State files: PickedFile[] = [];
+  @State page: string = 'home';
+  @State rejoin: LiveTransferView | undefined = undefined;
+  @State busy: boolean = false;
   @State initError: string = '';
-  @State discoveryWarning: string = '';
-  @State toastMessage: string = '正在初始化本地加密直传引擎...';
+  @State buildIssue: string = '';
+  @State hint: string = '';
+  @State problem: boolean = false;
+  @State remember: boolean = false;
+  @State diagnostics: boolean = false;
+  @State keepBright: boolean = false;
+  @State screenActive: boolean = false;
+  @State codeReset: number = 0;
+  @State networkHint: string = '';
+  @State pairing: boolean = false;
+  @State prepText: string = '';
+  private preparation: Preparation | undefined = undefined;
+  @State browserBack: number = 0;
+  @State submitting: boolean = false;
+  @State issue: string = '';
+  @State now: number = Math.floor(Date.now() / 1000);
+  @State offer: QrOffer | undefined = undefined;
+  private startingAt: number = 0;
+  @State pausedRefresh: boolean = false;
+  @State refreshBlocked: boolean = false;
 
-  private bridge: NativeZTransferBridge = new NativeZTransferBridge();
-  private directLink: DirectLinkManager | undefined = undefined;
-  private bleQueue: BleSendQueue = new BleSendQueue();
-  private pollTimerId: number = -1;
-  private cacheDir: string = '';
-  private promptedMediaIds: Set<string> = new Set<string>();
-  private mediaDialogBusy: boolean = false;
+  @State hot: HotspotView = emptyHotspot();
+  private hotspot: HotspotSession = new HotspotSession();
+  private client?: AppClient;
+  private clock: number = -1;
+  private noticeTimer: number = -1;
+  private visible: boolean = true;
+  private alive: boolean = true;
+  private initializing: boolean = false;
+  private snapshotKey: string = '';
+  private scroller: Scroller = new Scroller();
+  private snapshots: SnapshotPoller = new SnapshotPoller(
+    async (): Promise<EngineStateSnapshot> => {
+      if (!this.client) {
+        throw new Error('not initialized');
+      }
+      return this.client.native.snapshot(this.page !== 'history');
+    },
+    (state: EngineStateSnapshot) => { this.apply(state); },
+    () => this.hasPrompt() || this.activeTransfer(),
+    (kind: string, count: number) => {
+      if (kind === 'recovered') {
+        hilog.info(0x5A54, 'ZTransferState', 'Refresh recovered after %{public}d failures', count);
+      } else {
+        hilog.warn(0x5A54, 'ZTransferState', 'Refresh failure %{public}s count=%{public}d', kind, count);
+      }
+    }
+  );
+  private screen: TransferScreen = new TransferScreen((held: boolean, error: string) => {
+    if (!this.alive) {
+      return;
+    }
+    this.screenActive = held;
+    if (error) {
+      this.keepBright = false;
+      this.message(error, true);
+    }
+  });
+
+  private syncScreen(): void {
+    this.screen.request(this.alive && this.visible && this.keepBright && !this.pausedRefresh &&
+      this.snap.transfers.some((item: LiveTransferView) => transferring(item.status)));
+  }
 
   aboutToAppear(): void {
-    this.initEngine();
-    this.onSharedUrisUpdated();
+    this.alive = true;
+    this.onShare();
+    this.boot();
+    this.clock = setInterval(() => {
+      const time = Math.floor(Date.now() / 1000);
+      if (this.hotspot.expired(time) && !this.busy && !this.hasPrompt() && !this.activeTransfer()) {
+        this.stopHotspot(true);
+      }
+      if (this.offer || this.hasPrompt()) {
+        this.now = time;
+      }
+      if (this.offer && this.offer.expires_at_unix <= time) {
+        this.closeCode();
+        this.message('二维码已过期，可重新生成');
+      }
+      const now = Date.now();
+      this.snapshots.watch(now);
+      this.refreshBlocked = this.visible && this.snapshots.blocked(now);
+      this.pausedRefresh = this.visible && (this.snapshots.stale(now) ||
+        (this.initializing && this.startingAt > 0 && now - this.startingAt > 7000));
+      if (this.pausedRefresh && this.keepBright) {
+        this.screen.request(false);
+      }
+    }, 1000);
+  }
+
+  onPageShow(): void {
+    this.visible = true;
+    if (this.snap.listen_port) {
+      this.refresh();
+    }
+  }
+
+  onPageHide(): void {
+    this.visible = false;
+    this.screen.request(false);
+    this.snapshots.suspend();
+    this.pausedRefresh = false;
+    this.closeCode();
   }
 
   aboutToDisappear(): void {
-    this.bleQueue.cancel();
-    if (this.pollTimerId >= 0) {
-      clearInterval(this.pollTimerId);
-      this.pollTimerId = -1;
+    this.alive = false;
+    this.screen.request(false);
+    this.preparation?.stop();
+    this.hotspot.end();
+    this.client?.setDiagnostics(false);
+    this.snapshots.suspend();
+    clearTimeout(this.noticeTimer);
+    clearInterval(this.clock);
+    this.closeCode();
+  }
+
+  onBackPress(): boolean {
+    if (this.offer) {
+      this.closeCode();
+      return true;
     }
-    if (this.directLink) {
-      this.directLink.stop();
+    if (this.hasPrompt()) {
+      return true;
+    }
+    if (this.page === 'inbox' || this.page === 'folders') {
+      this.browserBack++;
+      return true;
+    }
+    if (this.page !== 'home') {
+      this.navigate('home');
+      return true;
+    }
+    return false;
+  }
+
+  private navigate(target: string): void {
+    const changeScope = (this.page === 'history') !== (target === 'history');
+    if (target !== 'reconnect' && this.rejoin) {
+      this.rejoin = undefined;
+      this.networkHint = '';
+      this.codeReset++;
+    }
+    this.page = target;
+    if (changeScope) {
+      this.refresh();
+    }
+    this.scroller.scrollTo({ xOffset: 0, yOffset: 0 });
+  }
+
+  private message(text: string, error: boolean = false): void {
+    clearTimeout(this.noticeTimer);
+    this.hint = text;
+    this.problem = error;
+    this.noticeTimer = setTimeout(() => { this.hint = ''; }, error ? 7000 : 3300);
+  }
+
+  private explain(error: BusinessError): void {
+    if (error.code !== 20101002) {
+      this.message(friendlyError(error.message ?? '操作失败，请重试'), true);
     }
   }
 
-  private initEngine(): void {
+  private async boot(): Promise<void> {
+    if (this.initializing) {
+      return;
+    }
+    this.initializing = true;
     this.initError = '';
     try {
-      const ctx = getContext(this) as common.UIAbilityContext;
-      if (!ctx || !ctx.filesDir) {
-        throw new Error('无法获取应用沙箱目录 filesDir');
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      this.client = new AppClient(context);
+      this.startingAt = Date.now();
+      const data = await this.client.boot();
+      this.buildIssue = componentIssue(data.native_build);
+      if (this.buildIssue) {
+        hilog.warn(0x5A54, 'ZTransferState', 'Native release is missing or mismatched');
       }
-      const filesDir = ctx.filesDir;
-      this.cacheDir = ctx.cacheDir;
-      const dataDir = `${filesDir}/ztransfer_data`;
-      const recvDir = `${filesDir}/ZTransferReceived`;
-      const snap = this.bridge.initNode(dataDir, recvDir, this.nickname);
-      this.applySnapshot(snap);
-      this.receiveDirLabel = '应用沙箱（点击右侧按钮切换至文件管理 Download 目录）';
-      this.toastMessage = '就绪 · 局域网 + 蓝牙临时直连 mTLS 1.3 加密传输';
-
-      if (!this.directLink) {
-        this.directLink = new DirectLinkManager(
-          this.bridge,
-          (status: ActiveDirectNetworkStatus, toast?: string, refreshNow?: boolean) => {
-            this.directNetStatus = status;
-            if (toast) {
-              this.toastMessage = toast;
-            }
-            if (refreshNow) {
-              this.refreshState();
-            }
-          }
-        );
-        this.directLink.start(ctx, this.visibilityMode);
-      }
-
-      if (this.pollTimerId < 0) {
-        this.pollTimerId = setInterval(() => {
-          this.refreshState();
-        }, 1000);
-      }
-
-      this.linkPublicDownloadFolder(false);
+      this.apply(data);
+      this.refresh();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.initError = msg;
-      this.toastMessage = `初始化失败：${msg}`;
+      this.initError = friendlyError(err instanceof Error ? err.message : String(err));
+      this.pausedRefresh = false;
+    } finally {
+      this.startingAt = 0;
+      this.initializing = false;
     }
   }
 
-  private async linkPublicDownloadFolder(showToast: boolean): Promise<void> {
-    try {
-      const ctx = getContext(this) as common.UIAbilityContext;
-      const publicPath = await acquirePublicDownloadDir(ctx);
-      if (publicPath) {
-        this.bridge.setReceiveDir(publicPath);
-        this.publicDownloadReady = true;
-        this.receiveDirLabel = '文件管理 → Download → org.ztransfer.harmony（单张图片/视频自动存相册 ZTransfer）';
-        if (showToast) {
-          this.toastMessage = '已连接系统「文件管理 → Download」专属文件夹';
-        }
-      }
-    } catch (err) {
-      if (showToast) {
-        this.toastMessage = `连接下载目录失败：${err instanceof Error ? err.message : String(err)}`;
-      }
-    }
+  private hasPrompt(): boolean {
+    return this.snap.pending_pairings.length > 0 || this.snap.pending_incoming_transfers.length > 0 ||
+      !!this.snap.active_outbound_pin;
   }
 
-  private refreshState(): void {
-    try {
-      const snap = this.bridge.getState();
-      this.applySnapshot(snap);
-      this.checkAndRouteCompletedMedia(snap.transfers);
-    } catch {
-      // Ignore transient poll errors before init completes.
-    }
-  }
-
-  private applySnapshot(snap: EngineStateSnapshot): void {
-    this.nickname = snap.nickname;
-    this.visibilityMode = snap.visibility;
-    this.discoveryWarning = snap.discovery_warning ?? '';
-    this.nearbyDevices = snap.nearby_devices;
-    this.blePeers = snap.ble_peers ?? [];
-    this.trustedPeers = snap.trusted_peers;
-    this.pendingPairings = snap.pending_pairings;
-    this.pendingIncoming = snap.pending_incoming_transfers;
-    this.activeOutboundPin = snap.active_outbound_pin;
-    this.transfers = snap.transfers;
-  }
-
-  private checkAndRouteCompletedMedia(transfers: LiveTransferView[]): void {
-    if (this.mediaDialogBusy) {
+  private apply(data: EngineStateSnapshot): void {
+    if (!this.alive) {
       return;
     }
-    const batch: PendingMediaItem[] = [];
-    for (let i = 0; i < transfers.length; i++) {
-      const tx = transfers[i];
-      if (
-        tx.direction !== 'receive' ||
-        tx.status !== 'completed' ||
-        !tx.final_path ||
-        this.promptedMediaIds.has(tx.transfer_id) ||
-        this.savedGalleryIds.includes(tx.transfer_id)
-      ) {
-        continue;
-      }
-      const media = classifyStandaloneMedia(tx.title);
-      if (media) {
-        this.promptedMediaIds.add(tx.transfer_id);
-        batch.push({
-          transferId: tx.transfer_id,
-          relativePath: tx.title,
-          localPath: tx.final_path,
-          media: media
-        });
-      }
+    this.pausedRefresh = false;
+    if (this.diagnostics) {
+      this.client?.sample(data);
     }
-    if (batch.length === 0) {
+    const key = JSON.stringify(data);
+    if (key === this.snapshotKey) {
+      this.syncScreen();
       return;
     }
-
-    this.mediaDialogBusy = true;
-    const ctx = getContext(this) as common.UIAbilityContext;
-    saveStandaloneMediaBatchViaDialog(ctx, batch)
-      .then((saved: string[]) => {
-        if (saved.length > 0) {
-          this.savedGalleryIds = [...this.savedGalleryIds, ...saved];
-          this.toastMessage = `已将 ${saved.length} 个图片/视频保存至系统相册（来源相册：ZTransfer）`;
-        } else {
-          this.toastMessage = '已取消保存至相册，文件已安全保留在文件管理 Download 目录';
-        }
-      })
-      .catch((err: Object) => {
-        this.toastMessage = `写入相册失败（文件已保留在下载目录）：${String(err)}`;
-      })
-      .finally(() => {
-        this.mediaDialogBusy = false;
-      });
-  }
-
-  private onSharedUrisUpdated(): void {
-    if (!this.sharedFileUris || this.sharedFileUris.length === 0) {
-      return;
-    }
-    const merged: PickedFile[] = [...this.selectedFiles];
-    for (let i = 0; i < this.sharedFileUris.length; i++) {
-      const uri = this.sharedFileUris[i];
-      if (!merged.some((f: PickedFile) => f.uri === uri)) {
-        const decoded = decodeURIComponent(uri);
-        const slash = decoded.lastIndexOf('/');
-        const name = slash >= 0 ? decoded.slice(slash + 1) : decoded;
-        const item: PickedFile = { uri: uri, fileName: name };
-        merged.push(item);
+    if (this.offer && this.offer.session_id !== data.active_qr_session) {
+      this.offer = undefined;
+      if (data.qr_network_changed) {
+        this.message('网络已切换，请重新生成二维码');
       }
     }
-    this.selectedFiles = merged;
-    this.toastMessage = `已通过系统分享导入 ${this.sharedFileUris.length} 个文件，点击下方设备即可发送`;
-    AppStorage.setOrCreate<string[]>('sharedFileUris', []);
-  }
-
-  private async resolveSelectedPaths(): Promise<string[]> {
-    if (this.selectedFiles.length === 0) {
-      this.toastMessage = '请先选择文件或从相册/文件管理器分享进来';
-      return [];
+    const previous = this.snap;
+    const retired = previous.transfers.some((old: LiveTransferView) => {
+      return old.direction === 'upload' && (isActive(old) || old.can_resume) &&
+        !data.transfers.some((t: LiveTransferView) => t.transfer_id === old.transfer_id && (isActive(t) || t.can_resume));
+    });
+    this.snapshotKey = key;
+    this.snap = data;
+    this.syncScreen();
+    if (this.rejoin && !resumeRow(data.transfers, this.rejoin.transfer_id)) {
+      this.navigate('history');
     }
-    const uris: string[] = this.selectedFiles.map((f: PickedFile) => f.uri);
-    return await resolveUrisToSendablePaths(this.cacheDir, uris);
+    const list = deviceRows(data);
+    if (JSON.stringify(list) !== JSON.stringify(this.devices)) {
+      this.devices = list;
+    }
+    if (!this.hasPrompt()) {
+      this.issue = '';
+    }
+    if (retired) {
+      this.client?.tidy();
+    }
   }
 
-  private async sendToConnectedPeer(peer: ConnectedPeerView): Promise<void> {
+  private refresh(): void {
+    if (this.visible && this.alive && this.client && this.snap.listen_port) {
+      this.snapshots.refresh();
+    }
+  }
+
+  private append(items: PickedFile[]): boolean {
+    const seen = new Set<string>(this.files.map((item: PickedFile) => item.uri));
+    const fresh = items.filter((item: PickedFile) => !seen.has(item.uri));
+    if (fresh.length > 0) {
+      this.files = this.files.concat(fresh);
+      this.navigate('home');
+      return true;
+    }
+    return false;
+  }
+
+  private onShare(): void {
+    if (!this.sharedFileUris || !this.sharedFileUris.length) {
+      return;
+    }
+    const incoming = this.sharedFileUris;
+    this.sharedFileUris = [];
     try {
-      const localPaths = await this.resolveSelectedPaths();
-      if (localPaths.length === 0) {
+      const entries = describeUris(incoming);
+      if (entries.length === 0) {
+        this.message('未添加文件，请在应用内重新选择', true);
         return;
       }
-      if (peer.transport === 'direct_wifi' && this.directLink) {
-        this.directLink.sendToConnectedDirectPeer(peer, localPaths);
+      const added = this.append(entries);
+      this.message(added ? '已添加分享的文件，请选择接收设备' : '文件已在待发送列表');
+    } catch (err) {
+      this.message('无法读取分享的文件，请在应用内选择', true);
+    }
+  }
+
+  private async pick(folder: boolean, media: boolean = false): Promise<void> {
+    if (this.busy) {
+      return;
+    }
+    this.busy = true;
+    try {
+      const picked = media ? await pickMediaToSend() : await pickFilesToSend(folder);
+      if (picked.length > 0 && !this.append(picked)) {
+        this.message('文件已在待发送列表');
+      }
+    } catch (err) {
+      this.explain(err as BusinessError);
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private async send(peers: DeviceRow[], code: string, pairOnly: boolean = false): Promise<void> {
+    if (!this.client || this.busy) {
+      return;
+    }
+    const selection: PickedFile[] = pairOnly ? [] : this.files.slice();
+    this.busy = true;
+    this.pairing = !!code;
+    const job = new Preparation((index: number, count: number, written: number, size: number) => {
+      if (!this.alive) {
+        return;
+      }
+      const part = count > 1 ? ' ' + index.toString() + ' / ' + count.toString() + ' 项' : '';
+      this.prepText = size > 0 ? '正在准备' + part + ' · 已复制 ' + byteSize(written) + ' / ' + byteSize(size) :
+        '正在准备发送' + part;
+    });
+    this.preparation = job;
+    this.networkHint = '';
+    this.hint = '';
+    try {
+      const result = await this.client.submit(selection, peers, code, this.remember, () => {
+        this.pairing = false;
+        if (code) {
+          this.hotspot.authenticated();
+        }
+        this.codeReset += 1;
+        this.refresh();
+      }, job);
+      if (result.failures.length === 0 && result.queued) {
+        const submitted = new Set<string>(selection.map((item: PickedFile) => item.uri));
+        this.files = this.files.filter((item: PickedFile) => !submitted.has(item.uri));
+      }
+      const failed = result.failures.map((peer: DeviceRow) => peer.nickname).join('、');
+      this.message(failed ? failed + ' · ' + result.message : result.message, !!failed);
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : '';
+      if (job.stopped()) {
+        this.message('已停止准备，待发送列表已保留');
+      } else if (code && !this.pairing) {
+        this.message('已配对，尚未发送。' + friendlyError(raw), true);
+      } else if (code && raw.includes('扫码')) {
+        this.hotspot.needsCode();
+        this.networkHint = friendlyError(raw);
+        this.scroller.scrollEdge(Edge.Top);
       } else {
-        this.bridge.startSendPaths(
-          peer.host,
-          peer.port,
-          peer.nickname,
-          peer.peerFingerprint.length > 0 ? peer.peerFingerprint : undefined,
-          localPaths,
-          this.trustAfterPair
-        );
-        this.toastMessage = `已向已连接设备「${peer.nickname}」发起加密传输`;
+        this.explain(err as BusinessError);
       }
-      this.selectedFiles = [];
-      this.refreshState();
-    } catch (err) {
-      this.toastMessage = `发送失败：${String(err)}`;
+    } finally {
+      this.preparation = undefined;
+      this.prepText = '';
+      this.pairing = false;
+      this.busy = false;
+      this.refresh();
     }
   }
 
-  private async sendToDevice(dev: DiscoveredDevice): Promise<void> {
+  private async scan(): Promise<void> {
+    if (this.busy || !this.client) {
+      return;
+    }
+    this.busy = true;
+    const targetId = this.rejoin?.transfer_id;
+    let code = '';
     try {
-      const localPaths = await this.resolveSelectedPaths();
-      if (localPaths.length === 0) {
-        return;
-      }
-      this.bridge.startSendPaths(
-        dev.host,
-        dev.port,
-        dev.nickname,
-        dev.trusted_fingerprint,
-        localPaths,
-        this.trustAfterPair
-      );
-      if (this.directLink) {
-        this.directLink.registerLanConnectedPeer(
-          dev.host,
-          dev.port,
-          dev.nickname,
-          dev.trusted_fingerprint ?? ''
-        );
-      }
-      this.selectedFiles = [];
-      this.toastMessage = dev.trusted
-        ? `已向已信任设备「${dev.nickname}」发起加密传输`
-        : `已向「${dev.nickname}」发起连接，请在对方输入 6 位配对码`;
-      this.refreshState();
+      code = await this.client.scan();
     } catch (err) {
-      this.toastMessage = `发送失败：${String(err)}`;
+      this.message('未完成扫码，也可以粘贴电脑端口令连接');
+    } finally {
+      this.busy = false;
+    }
+    if (code && this.alive && this.rejoin?.transfer_id === targetId) {
+      this.useCode(code, true);
     }
   }
 
-  private async sendToLanBatch(devs: DiscoveredDevice[]): Promise<void> {
-    try {
-      const localPaths = await this.resolveSelectedPaths();
-      if (localPaths.length === 0) {
+  private useCode(code: string, scanned: boolean): void {
+    if (!scanned) {
+      this.codeReset++;
+    }
+    if (code.startsWith(HOTSPOT_PREFIX)) {
+      if (this.hotspot.active()) {
+        this.message('请先结束本次热点直传，或改扫普通连接码', true);
         return;
       }
-      let okCount = 0;
-      for (let i = 0; i < devs.length; i++) {
-        const dev = devs[i];
+      try {
+        const ticket = decodeHotspot(code, Math.floor(Date.now() / 1000));
+        if (this.rejoin && this.rejoin.reconnect_to !== ticket.fingerprint) {
+          this.message('这不是原任务的电脑，请换用原电脑上的热点码', true);
+          return;
+        }
+        const host = ticket.host === 'phone';
+        const title = host ? '由手机开启临时热点？' : '加入电脑临时热点？';
+        const details = host ? '保持电脑热点码窗口打开，电脑将查找并加入本次临时热点。' :
+          '手机会离开当前 Wi-Fi。已选择的文件会保留，不会自动发送。';
+        const items: PickedFile[] = this.rejoin ? [] : this.files.slice();
+        const sending = host && items.length > 0;
+        const send = sending ? '认证后将发送已选的 ' + items.length.toString() + ' 项。' : '';
+        this.confirm(title, ticket.ssid + '\n' + details + send + '切换网络可能中断下载。确认二维码来自自己的电脑后再继续。',
+          sending ? '开启并发送' : (host ? '开启热点' : '确认加入'),
+          () => { this.startHotspot(ticket, items); });
+      } catch (err) {
+        this.message(err instanceof Error ? err.message : '未识别的热点码', true);
+      }
+      return;
+    }
+    if (this.rejoin && !matchingPc(code, this.rejoin.reconnect_to ?? '')) {
+      this.message('口令与原任务的电脑不匹配，请在原电脑上重新生成', true);
+      return;
+    }
+    if (!this.hotspot.accepts(code)) {
+      this.networkHint = '这个普通码与本次热点的电脑不匹配。请在原电脑上刷新口令，或结束本次热点直传';
+      this.scroller.scrollEdge(Edge.Top);
+      return;
+    }
+    if (this.rejoin || this.hotspot.receiveOnly()) {
+      this.send([], code, true);
+    } else if (scanned && this.files.length > 0) {
+      this.confirm('连接并发送？', '将向扫码连接的设备发送已选的 ' + this.files.length.toString() + ' 项。', '连接并发送',
+        () => { this.send([], code); });
+    } else {
+      this.send([], code);
+    }
+  }
+
+  private async startHotspot(ticket: HotspotInvite, items: PickedFile[]): Promise<void> {
+    if (!this.alive || !this.visible || this.busy || this.hotspot.active()) {
+      return;
+    }
+    this.busy = true;
+    this.networkHint = '';
+    this.codeReset++;
+    this.scroller.scrollEdge(Edge.Top);
+    const targetId = this.rejoin?.transfer_id;
+    const result = await this.hotspot.begin(ticket, () => this.snap.nearby_devices,
+      (ip: string) => this.client?.native.hotspotAddress(ticket.passphrase, ip, ticket.port) ?? '',
+      (view: HotspotView) => {
+        if (this.alive) {
+          this.hot = view;
+        }
+      });
+    this.busy = false;
+    if (!this.alive) {
+      await this.hotspot.end();
+      return;
+    }
+    if (result.error) {
+      this.networkHint = result.error;
+      return;
+    }
+    if (!result.code && !result.scan) {
+      return;
+    }
+    if (!this.visible || (this.page !== 'home' && this.page !== 'reconnect') ||
+      this.rejoin?.transfer_id !== targetId) {
+      this.hotspot.needsCode();
+      return;
+    }
+    if (result.scan) {
+      await this.scan();
+      return;
+    }
+    const changed = items.length !== this.files.length ||
+      items.some((item: PickedFile, index: number) => item.uri !== this.files[index].uri);
+    await this.send([], result.code, !!targetId || this.hotspot.receiveOnly() || changed);
+    this.hotspot.needsCode();
+    if (!targetId && changed && this.hot.ready) {
+      this.message('选择内容已变化，请核对待发送文件后再发送');
+    }
+  }
+
+  private async stopHotspot(expired: boolean = false): Promise<void> {
+    if (await this.hotspot.end() && this.alive) {
+      this.message(expired ? '配对等待已超时，临时连接已结束' : '已结束热点直传。可在系统 Wi-Fi 中检查原网络');
+      this.refresh();
+    }
+  }
+
+  private confirm(title: string, message: string, label: string, action: () => void): void {
+    this.getUIContext().showAlertDialog({
+      title: title,
+      message: message,
+      primaryButton: { value: '返回', action: () => {} },
+      secondaryButton: { value: label, action: action }
+    });
+  }
+
+  private respond(kind: string, id: string, pin: string, remember: boolean): void {
+    if (!this.client || this.submitting) {
+      return;
+    }
+    this.issue = '';
+    this.submitting = true;
+    try {
+      const bridge = this.client.native;
+      if (kind === 'receive' || kind === 'reject') {
+        bridge.decideIncomingTransfer(id, kind === 'receive');
+      } else if (kind === 'pair') {
+        bridge.submitPairingPin(id, pin, remember);
+      } else if (kind === 'denyPin') {
+        bridge.rejectPairing(id);
+      } else if (kind === 'stop' && this.snap.active_outbound_pin?.session_id === id) {
+        bridge.cancelOutboundPairing();
+      }
+    } catch (err) {
+      this.issue = friendlyError(err instanceof Error ? err.message : String(err));
+    } finally {
+      this.submitting = false;
+      this.refresh();
+    }
+  }
+
+  private closeCode(): void {
+    if (this.offer) {
+      this.offer = undefined;
+      try {
+        this.client?.native.revokeQr();
+      } catch (err) {
+        this.message('未能撤销二维码，请等待口令到期', true);
+      }
+    }
+  }
+
+  private disconnect(peer: DeviceRow): void {
+    if (!peer.fingerprint) {
+      return;
+    }
+    const fp = peer.fingerprint;
+    this.confirm('断开设备？', '与「' + peer.nickname + '」的传输可能会中断。', '断开', () => {
+      this.setting('disconnect', fp);
+    });
+  }
+
+  private async setting(action: string, value: string): Promise<void> {
+    if (action === 'bright') {
+      this.keepBright = value === 'yes';
+      this.syncScreen();
+      return;
+    }
+    if (!this.client || this.busy) {
+      return;
+    }
+    const native = this.client.native;
+    if (action === 'diagnostics') {
+      this.diagnostics = value === 'yes';
+      this.client.setDiagnostics(this.diagnostics);
+      this.refresh();
+      return;
+    }
+    this.busy = true;
+    try {
+      if (action === 'name') {
+        native.setNickname(value);
+        this.message('名称已更新');
+      } else if (action === 'mode') {
+        native.setVisibility(value as VisibilityMode);
+      } else if (action === 'inbox') {
+        await this.client.switchDirectory(value === 'private');
+        this.message('已更改新任务的接收位置');
+      } else if (action === 'remember') {
+        this.remember = value === 'yes';
+      } else if (action === 'offer') {
+        const offer = await native.generateQr(this.remember);
+        if (!this.visible || !offer.addrs.some((ip: string) => !ip.startsWith('127.'))) {
+          native.revokeQr();
+          this.message('请先连接 Wi-Fi 或电脑热点', true);
+        } else {
+          this.now = Math.floor(Date.now() / 1000);
+          this.offer = offer;
+        }
+      } else if (action === 'disconnect') {
+        native.disconnect(value);
+        this.message('已断开连接');
+      } else if (action === 'browse') {
+        this.navigate('inbox');
+      } else {
+        const peer = this.snap.trusted_peers.find((item: TrustedPeerView) => item.fingerprint === value);
+        if (!peer) {
+          return;
+        }
+        if (action === 'revoke') {
+          this.confirm('移除信任？', '将断开「' + peer.nickname + '」，下次传输需重新配对。', '移除',
+            () => { this.setting('confirmedRevoke', value); });
+        } else if (action === 'confirmedRevoke') {
+          native.revokePeer(value);
+          this.message('已移除信任');
+        } else if (action === 'auto') {
+          this.confirm('开启自动接收？', '允许「' + peer.nickname + '」直接保存文件，不再逐次询问。请只对自己的设备开启。',
+            '开启', () => { this.setting('confirmedAuto', value); });
+        } else if (action === 'ask' || action === 'confirmedAuto') {
+          native.setPeerAutoAccept(value, action === 'confirmedAuto');
+        }
+      }
+    } catch (err) {
+      this.explain(err as BusinessError);
+    } finally {
+      this.busy = false;
+      this.refresh();
+    }
+  }
+
+  private async exportPath(path: string): Promise<void> {
+    if (!this.client || this.busy) {
+      return;
+    }
+    this.busy = true;
+    try {
+      if (await this.client.export(path)) {
+        this.message('已保存副本，原文件仍在接收位置');
+      }
+    } catch (err) {
+      this.explain(err as BusinessError);
+    } finally {
+      this.busy = false;
+    }
+  }
+
+  private async task(action: string, item: LiveTransferView): Promise<void> {
+    if (!this.client) {
+      return;
+    }
+    const id = item.transfer_id;
+    const native = this.client.native;
+    try {
+      if (action === 'pause') {
+        native.pause(id);
+      } else if (action === 'reconnect' && item.reconnect_to && item.can_resume && !this.busy) {
+        this.rejoin = item;
+        this.networkHint = '';
+        this.codeReset++;
+        this.navigate('reconnect');
+      } else if (action === 'resume') {
+        native.resume(id);
+        if (this.rejoin?.transfer_id === id) {
+          this.navigate('history');
+        }
+      } else if (action === 'cancel') {
+        this.confirm('取消发送？', '从队列移除「' + item.title + '」。原文件和已接收的文件都会保留。',
+          '取消发送', () => { this.task('confirmedCancel', item); });
+      } else if (action === 'confirmedCancel') {
+        native.cancelTransfer(id);
+      } else if (action === 'discard' && item.can_discard) {
+        this.confirm('丢弃未完成的接收？', '将删除「' + item.title +
+          '」的临时数据，之后无法继续此任务。已保存的文件会保留。', '确认丢弃',
+          () => { this.task('confirmedDiscard', item); });
+      } else if (action === 'confirmedDiscard' && item.can_discard) {
+        await native.discardReceived(item);
+        this.message('已清理临时数据，已保存的文件仍保留');
+      } else if (action === 'addReceipt' && !this.busy) {
+        this.busy = true;
         try {
-          this.bridge.startSendPaths(
-            dev.host,
-            dev.port,
-            dev.nickname,
-            dev.trusted_fingerprint,
-            localPaths,
-            this.trustAfterPair
-          );
-          if (this.directLink) {
-            this.directLink.registerLanConnectedPeer(
-              dev.host,
-              dev.port,
-              dev.nickname,
-              dev.trusted_fingerprint ?? ''
-            );
+          const selected = await this.client.selectReceipt(item);
+          this.message(this.append([selected]) ? '已添加，请选择发送设备' : '已在待发送列表');
+        } finally {
+          this.busy = false;
+        }
+      } else if (action === 'export' && item.final_path) {
+        await this.exportPath(item.final_path);
+      } else if (action === 'galleryDenied') {
+        this.message('未获得图库保存授权，原文件已保留。请重试或选择另存到。', true);
+      } else if (action === 'gallery') {
+        if (this.busy) {
+          this.message('正在处理文件，请稍后再试');
+          return;
+        }
+        this.busy = true;
+        try {
+          if (await this.client.gallery(item)) {
+            this.message('已保存到相册，接收原件已保留');
+          } else {
+            this.message('未能保存到相册，接收原件已保留', true);
           }
-          okCount += 1;
-        } catch {
-          // Continue sending to remaining targets
+        } finally {
+          this.busy = false;
+        }
+      } else if (action === 'location' && item.final_path) {
+        if (item.final_path.startsWith(this.client.inbox + '/')) {
+          this.navigate('inbox');
+        } else {
+          this.getUIContext().showAlertDialog({
+            title: '接收位置', message: item.final_path.replace('/storage/Users/currentUser/', ''),
+            confirm: { value: '知道了', action: () => {} }
+          });
         }
       }
-      if (okCount > 0) {
-        this.selectedFiles = [];
-        this.toastMessage = `已向 ${okCount} 台局域网设备批量发起发送`;
-        this.refreshState();
-      }
     } catch (err) {
-      this.toastMessage = `批量发送失败：${String(err)}`;
+      this.explain(err as BusinessError);
+    } finally {
+      this.refresh();
     }
   }
 
-  private async sendToBlePeer(peer: BleDiscoveredPeer): Promise<void> {
-    if (!this.directLink) {
-      this.toastMessage = '蓝牙直连服务未就绪';
-      return;
-    }
-    try {
-      const localPaths = await this.resolveSelectedPaths();
-      if (localPaths.length === 0) {
-        return;
+  private clearHistory(): void {
+    this.confirm('清除已结束记录？', '保留收到的文件和可继续的任务。应用内文件可以从设置中查看。', '清除', () => {
+      try {
+        this.client?.native.clearHistory();
+        this.client?.tidy();
+        this.refresh();
+      } catch (err) {
+        this.explain(err as BusinessError);
       }
-      const summary = this.selectedFiles.length === 1
-        ? this.selectedFiles[0].fileName
-        : `${this.selectedFiles.length} 个文件`;
-      await this.directLink.initiateBleDirectSend(peer, localPaths, summary, this.trustAfterPair);
-      this.selectedFiles = [];
-      this.refreshState();
-    } catch (err) {
-      this.toastMessage = `蓝牙临时组网失败：${err instanceof Error ? err.message : String(err)}`;
-    }
+    });
   }
 
-  private async sendToBleBatch(peers: BleDiscoveredPeer[]): Promise<void> {
-    if (!this.directLink) {
-      this.toastMessage = '蓝牙直连服务未就绪';
-      return;
-    }
-    try {
-      const localPaths = await this.resolveSelectedPaths();
-      if (localPaths.length === 0) {
-        return;
+  private highlighted(id: string): boolean {
+    return this.page === id || (this.page === 'inbox' && id === 'settings') ||
+      ((this.page === 'folders' || this.page === 'reconnect') && id === 'home');
+  }
+
+  @Builder
+  navigationButton(id: string, title: string, symbol: Resource, inactive: Resource) {
+    Button() {
+      Column({ space: 3 }) {
+        Image(this.highlighted(id) ? symbol : inactive)
+          .width(23).height(23)
+        Text(title).fontSize(12).fontWeight(FontWeight.Medium)
+          .fontColor(this.highlighted(id) ?
+            $r('app.color.accent') : $r('app.color.muted'))
       }
-      const summary = this.selectedFiles.length === 1
-        ? this.selectedFiles[0].fileName
-        : `${this.selectedFiles.length} 个文件`;
-      this.selectedFiles = [];
-      const dl = this.directLink;
-      await this.bleQueue.runSequential(
-        peers,
-        async (peer: BleDiscoveredPeer) => {
-          await dl.initiateBleDirectSend(peer, localPaths, summary, this.trustAfterPair);
+    }.layoutWeight(1).height(54).type(ButtonType.Normal).borderRadius(15)
+      .accessibilityText(title).backgroundColor(Color.Transparent).onClick(() => this.navigate(id))
+  }
+
+  @Builder
+  header() {
+    Row({ space: 10 }) {
+      Image($r('app.media.zt_brand')).height(34).width(34)
+      Text('ZTransfer').fontSize(21).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
+      Blank()
+      Column({ space: 2 }) {
+        Text(this.snap.nickname).fontSize(14).fontWeight(FontWeight.Medium)
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor($r('app.color.ink'))
+        Text(!this.snap.listen_port ? '正在启动' : visibilityText(this.snap.visibility))
+          .fontSize(11).fontColor(this.snap.visibility === 'invisible' ? $r('app.color.muted') : $r('app.color.good'))
+      }.constraintSize({ maxWidth: '49%' }).alignItems(HorizontalAlign.End)
+        .onClick(() => this.navigate('settings'))
+    }.width('100%').height(66).padding({ left: 18, right: 18 }).backgroundColor($r('app.color.page'))
+  }
+
+  private activeTransfer(): boolean {
+    return this.snap.transfers.some((item: LiveTransferView) => isActive(item));
+  }
+
+  @Builder
+  recent() {
+    TransferPanel({
+      tasks: this.snap.transfers, compact: true, keeping: this.screenActive,
+      onHistory: () => this.navigate('history'),
+      onTask: (action: string, task: LiveTransferView) => { this.task(action, task); }
+    })
+  }
+
+  private rejoined(): boolean {
+    const current = resumeRow(this.snap.transfers, this.rejoin?.transfer_id ?? '');
+    return current !== undefined && !current.reconnect_to;
+  }
+
+  @Builder
+  connectCard() {
+    ConnectCard({
+      selectedCount: this.rejoin ? 0 : this.files.length, busy: this.busy, reset: this.codeReset, networkHint: this.networkHint,
+      onDismissHint: () => { this.networkHint = ''; },
+      onScan: () => { this.scan(); },
+      hot: this.hot,
+      onScanOrdinary: () => { this.hotspot.manual(); },
+      onEndHotspot: () => {
+        this.confirm('结束热点直传？', '经此热点进行的传输可能中断。只清理应用本次建立的临时连接。', '结束',
+          () => { this.stopHotspot(); });
+      },
+      onCode: (value: string) => { this.useCode(value, false); }
+    })
+  }
+
+  @Builder
+  dashboard() {
+    if (this.activeTransfer()) {
+      this.recent()
+    }
+    if (this.hot.name || this.networkHint) {
+      this.connectCard()
+    }
+    Composer({
+      files: this.files, busy: this.busy,
+      onMedia: () => { this.pick(false, true); },
+      onPick: (folder: boolean) => {
+        if (folder) {
+          this.navigate('folders');
+        } else {
+          this.pick(false);
+        }
+      },
+      onRemove: (uri: string) => {
+        this.files = uri ? this.files.filter((item: PickedFile) => item.uri !== uri) : [];
+      }
+    })
+    DeviceListsPanel({
+      devices: this.devices, ready: this.files.length > 0, busy: this.busy,
+      visibilityMode: this.snap.visibility, discoveryUnavailable: !!this.snap.discovery_warning,
+      onSend: (peers: DeviceRow[]) => { this.send(peers, ''); },
+      onDisconnect: (peer: DeviceRow) => { this.disconnect(peer); }
+    })
+    if (!this.hot.name && !this.networkHint) {
+      this.connectCard()
+    }
+    if (!this.activeTransfer()) {
+      this.recent()
+    }
+    Row({ space: 7 }) {
+      Image($r('app.media.zt_folder_muted')).width(17).height(17)
+      Text(this.snap.receive_dir === this.client?.inbox ? '接收到应用内' : '接收到下载目录')
+        .fontSize(13).fontColor($r('app.color.muted'))
+      Blank()
+      Text('可用 ' + byteSize(this.snap.free_space_bytes)).fontSize(13).fontColor($r('app.color.muted'))
+    }.width('100%').padding({ left: 6, right: 6 }).onClick(() => this.navigate('settings'))
+  }
+
+  @Builder
+  bodyContent() {
+    if (this.initError) {
+      Column({ space: 14 }) {
+        Text('暂时无法启动传输').fontSize(18).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
+        Text(this.initError).fontSize(14).fontColor($r('app.color.muted'))
+        Button('重试初始化').backgroundColor('#2864E6').onClick(() => { this.boot(); })
+      }.width('100%').padding(22).backgroundColor($r('app.color.paper')).borderRadius(18)
+    } else if (!this.snap.listen_port) {
+      LoadingProgress().width(42).height(42).color($r('app.color.accent')).margin({ top: 65 })
+      Text('正在准备接收位置…').fontColor($r('app.color.muted')).fontSize(14)
+    } else if (this.page === 'reconnect' && this.rejoin) {
+      ResumeCard({
+        name: this.rejoin.title, busy: this.busy, ready: this.rejoined(),
+        onClose: () => this.navigate('history'),
+        onResume: () => {
+          const current = resumeRow(this.snap.transfers, this.rejoin?.transfer_id ?? '');
+          if (current && !current.reconnect_to && !this.busy) {
+            this.task('resume', current);
+          }
+        }
+      })
+      if (!this.rejoined() || this.hot.name) {
+        this.connectCard()
+      }
+    } else if (this.page === 'home') {
+      this.dashboard()
+    } else if (this.page === 'history') {
+      TransferPanel({
+        tasks: this.snap.transfers, keeping: this.screenActive,
+        onTask: (action: string, item: LiveTransferView) => { this.task(action, item); },
+        onClear: () => this.clearHistory()
+      })
+    } else if (this.page === 'inbox' || this.page === 'folders') {
+      InboxPanel({
+        rootDir: this.client?.inbox ?? '', downloads: this.client?.downloads ?? '',
+        folders: this.page === 'folders', backToken: this.browserBack,
+        onExport: (path: string) => { this.exportPath(path); },
+        onAdd: (file: PickedFile) => {
+          if (!this.append([file])) {
+            this.message('已在待发送列表');
+          }
         },
-        (statusText: string) => {
-          this.bleQueueStatus = statusText;
-          if (statusText.length > 0) {
-            this.toastMessage = statusText;
-          }
-        }
-      );
-      this.refreshState();
-    } catch (err) {
-      this.toastMessage = `蓝牙队列群发失败：${err instanceof Error ? err.message : String(err)}`;
+        onSystem: () => { this.pick(true); },
+        onBack: () => this.navigate(this.page === 'inbox' ? 'settings' : 'home')
+      })
+    } else {
+      SettingsPanel({
+        nickname: this.snap.nickname, mode: this.snap.visibility,
+        privateInbox: this.snap.receive_dir === this.client?.inbox, free: this.snap.free_space_bytes,
+        peers: this.snap.trusted_peers, remember: this.remember, busy: this.busy, diagnostics: this.diagnostics,
+        keepBright: this.keepBright,
+        onSetting: (action: string, value: string) => { this.setting(action, value); }
+      })
     }
   }
 
-  private formatBytes(bytes: number): string {
-    const units = ['B', 'KiB', 'MiB', 'GiB'];
-    let i = 0;
-    let val = bytes;
-    while (val >= 1024 && i < units.length - 1) {
-      val /= 1024;
-      i++;
-    }
-    return `${val.toFixed(i === 0 ? 0 : 2)} ${units[i]}`;
-  }
-
-  private isPendingManualGallerySave(tx: LiveTransferView): boolean {
-    if (
-      tx.direction !== 'receive' ||
-      tx.status !== 'completed' ||
-      !tx.final_path ||
-      this.savedGalleryIds.includes(tx.transfer_id)
-    ) {
-      return false;
-    }
-    return classifyStandaloneMedia(tx.title) !== undefined;
+  @Builder
+  offerCard(offer: QrOffer) {
+    Column() {
+      Column({ space: 14 }) {
+        Text('扫码连接').fontSize(19).fontWeight(FontWeight.Bold).fontColor($r('app.color.ink'))
+        QRCode(offer.qr_uri).width(234).height(234).color(Color.Black).backgroundColor(Color.White)
+          .padding(16).borderRadius(12)
+        Text(remaining(offer.expires_at_unix, this.now) + ' 后失效 · 仅供本人设备扫描')
+          .fontSize(13).fontColor($r('app.color.muted'))
+        Button('关闭并失效').width('100%').height(42).backgroundColor('#2864E6')
+          .onClick(() => this.closeCode())
+      }.padding(18).width('100%').constraintSize({ maxWidth: 400 })
+        .backgroundColor($r('app.color.paper')).borderRadius(20)
+    }.height('100%').width('100%').padding(20).justifyContent(FlexAlign.Center)
+      .backgroundColor('#77152440').onClick(() => {})
   }
 
   build() {
-    Scroll() {
-      Column({ space: 12 }) {
-        // Header: Nickname + Visibility Mode + Trusted Devices button
-        Column({ space: 10 }) {
-          Row({ space: 8 }) {
-            Text('Z')
-              .width(34)
-              .height(34)
-              .textAlign(TextAlign.Center)
-              .fontSize(18)
-              .fontWeight(FontWeight.Bold)
-              .fontColor('#FFFFFF')
-              .backgroundColor('#2F81F7')
-              .borderRadius(8)
-            TextInput({ text: this.nickname, placeholder: '本机昵称' })
-              .layoutWeight(1)
-              .backgroundColor('#0D1117')
-              .fontColor('#EEF3F8')
-              .onSubmit(() => {
-                try {
-                  this.bridge.setNickname(this.nickname);
-                  if (this.directLink) {
-                    this.directLink.refreshAdvertisingPayload();
-                  }
-                  this.toastMessage = `已更新设备昵称：${this.nickname}`;
-                } catch {
-                  // Ignore before init
-                }
-              })
-              .onChange((v: string) => {
-                this.nickname = v;
-              })
-            Button(`信任(${this.trustedPeers.length})`)
-              .fontSize(12)
-              .backgroundColor('#1C2531')
+    Stack({ alignContent: Alignment.Center }) {
+      Column() {
+        this.header()
+        if (this.buildIssue || this.pausedRefresh || this.snap.discovery_warning) {
+          Row({ space: 9 }) {
+            Text(this.buildIssue || (this.pausedRefresh ?
+              (this.initializing ? '正在启动传输服务，请稍候' : (this.refreshBlocked ?
+                '进度长时间未更新，请先到对方设备查看记录，勿重复发送' : '进度更新延迟，正在重试。无需重复发送')) :
+              (this.snap.discovery_warning ?? '')))
+              .layoutWeight(1).fontSize(13).fontColor($r('app.color.warning'))
+            if (!this.buildIssue && !this.initializing && this.pausedRefresh && !this.refreshBlocked) {
+              Button('刷新状态').height(32).fontSize(13).fontColor($r('app.color.accent'))
+                .backgroundColor($r('app.color.paper')).onClick(() => { this.refresh(); })
+            }
+          }.width('100%').padding(10).backgroundColor($r('app.color.warning_surface'))
+        }
+        Scroll(this.scroller) {
+          Column({ space: 13 }) {
+            this.bodyContent()
+          }.width('100%').constraintSize({ maxWidth: 680 }).padding({ left: 14, right: 14, top: 3, bottom: 16 })
+        }.layoutWeight(1).width('100%').scrollBar(BarState.Auto).align(Alignment.Top)
+        if (this.busy && this.prepText) {
+          Row({ space: 9 }) {
+            Text(this.prepText).layoutWeight(1).fontSize(13).lineHeight(18).fontColor($r('app.color.accent'))
+            Button('停止准备').height(32).padding({ left: 9, right: 9 }).fontSize(13)
+              .backgroundColor($r('app.color.paper')).fontColor($r('app.color.danger'))
               .onClick(() => {
-                this.showTrustedPanel = !this.showTrustedPanel;
+                this.preparation?.stop();
+                this.prepText = '正在停止准备…';
               })
-          }
-          .width('100%')
-
-          Row({ space: 6 }) {
-            Button('所有人可见')
-              .layoutWeight(1)
-              .fontSize(12)
-              .backgroundColor(this.visibilityMode === 'everyone' ? '#2F81F7' : '#1C2531')
-              .onClick(() => {
-                try {
-                  this.bridge.setVisibility('everyone');
-                  this.visibilityMode = 'everyone';
-                  if (this.directLink) {
-                    this.directLink.updateVisibilityAdvertising('everyone');
-                  }
-                  this.toastMessage = '可见性：所有人可见';
-                } catch (e) {
-                  this.toastMessage = `切换可见性失败：${e instanceof Error ? e.message : String(e)}`;
-                }
-              })
-            Button('仅信任设备')
-              .layoutWeight(1)
-              .fontSize(12)
-              .backgroundColor(this.visibilityMode === 'trusted_only' ? '#2F81F7' : '#1C2531')
-              .onClick(() => {
-                try {
-                  this.bridge.setVisibility('trusted_only');
-                  this.visibilityMode = 'trusted_only';
-                  if (this.directLink) {
-                    this.directLink.updateVisibilityAdvertising('trusted_only');
-                  }
-                  this.toastMessage = '可见性：仅已信任设备可见';
-                } catch (e) {
-                  this.toastMessage = `切换可见性失败：${e instanceof Error ? e.message : String(e)}`;
-                }
-              })
-            Button('不可见')
-              .layoutWeight(1)
-              .fontSize(12)
-              .backgroundColor(this.visibilityMode === 'invisible' ? '#2F81F7' : '#1C2531')
-              .onClick(() => {
-                try {
-                  this.bridge.setVisibility('invisible');
-                  this.visibilityMode = 'invisible';
-                  if (this.directLink) {
-                    this.directLink.updateVisibilityAdvertising('invisible');
-                  }
-                  this.toastMessage = '可见性：不可见（仍可主动发送）';
-                } catch (e) {
-                  this.toastMessage = `切换可见性失败：${e instanceof Error ? e.message : String(e)}`;
-                }
-              })
-          }
-          .width('100%')
-
-          Row({ space: 8 }) {
-            Text(this.receiveDirLabel)
-              .fontSize(11)
-              .fontColor(this.publicDownloadReady ? '#56D364' : '#8B9BB0')
-              .layoutWeight(1)
-            if (!this.publicDownloadReady) {
-              Button('连接下载目录')
-                .fontSize(11)
-                .backgroundColor('#1C2531')
-                .onClick(() => {
-                  this.linkPublicDownloadFolder(true);
-                })
-            }
-          }
-          .width('100%')
+          }.width('100%').padding({ top: 6, bottom: 6, left: 14, right: 14 })
+            .backgroundColor($r('app.color.accent_surface'))
+        } else if (this.busy || this.hint) {
+          Text(this.busy ? (this.pairing ? '正在连接并核对设备身份…' : '正在处理，请稍候…') : this.hint)
+            .width('100%').fontSize(13).textAlign(TextAlign.Center).maxLines(3)
+            .padding({ top: 9, bottom: 9, left: 12, right: 12 })
+            .fontColor(this.problem && !this.busy ? $r('app.color.warning') : $r('app.color.accent'))
+            .backgroundColor(this.problem && !this.busy ? $r('app.color.warning_surface') : $r('app.color.accent_surface'))
         }
-        .width('100%')
-        .padding(12)
-        .borderRadius(12)
-        .backgroundColor('#161D26')
-
-        if (this.initError.length > 0) {
-          Column({ space: 8 }) {
-            Text('初始化失败（诊断详情）')
-              .fontSize(14)
-              .fontWeight(FontWeight.Bold)
-              .fontColor('#FF7B72')
-              .width('100%')
-            Text(this.initError)
-              .fontSize(12)
-              .fontColor('#FFD8D5')
-              .width('100%')
-            Button('重试初始化')
-              .fontSize(12)
-              .backgroundColor('#2F81F7')
-              .onClick(() => {
-                this.initEngine();
-              })
-          }
-          .width('100%')
-          .padding(12)
-          .borderRadius(12)
-          .backgroundColor('#3A1D1F')
-        }
-
-        if (this.discoveryWarning.length > 0) {
-          Column({ space: 4 }) {
-            Text(`局域网发现警告：${this.discoveryWarning}`)
-              .fontSize(12)
-              .fontColor('#F2CC60')
-              .width('100%')
-          }
-          .width('100%')
-          .padding(10)
-          .borderRadius(10)
-          .backgroundColor('#2E2614')
-        }
-
-        // Active temporary Wi-Fi Direct / P2P network banner
-        if (this.directNetStatus.active) {
-          Row({ space: 8 }) {
-            Column({ space: 3 }) {
-              Text('无局域网临时直连已激活')
-                .fontSize(13)
-                .fontWeight(FontWeight.Bold)
-                .fontColor('#56D364')
-              Text(this.directNetStatus.detail)
-                .fontSize(11)
-                .fontColor('#D0E6D5')
-            }
-            .layoutWeight(1)
-            .alignItems(HorizontalAlign.Start)
-
-            Button('关闭直连')
-              .fontSize(12)
-              .backgroundColor('#3A1D1F')
-              .fontColor('#FF7B72')
-              .onClick(() => {
-                this.bleQueue.cancel();
-                this.bleQueueStatus = '';
-                if (this.directLink) {
-                  this.directLink.teardownTemporaryNetwork();
-                }
-              })
-          }
-          .width('100%')
-          .padding(12)
-          .borderRadius(12)
-          .backgroundColor('#132A1B')
-        }
-
-        // Active Outbound 6-Digit PIN Card
-        if (this.activeOutboundPin) {
-          Column({ space: 6 }) {
-            Text(`请在「${this.activeOutboundPin.target_nickname}」输入 6 位配对码`)
-              .fontSize(14)
-              .fontColor('#EEF3F8')
-            Text(this.activeOutboundPin.pin_display)
-              .fontSize(34)
-              .fontWeight(FontWeight.Bold)
-              .letterSpacing(6)
-              .fontColor('#FFFFFF')
-              .padding({ left: 16, right: 16, top: 8, bottom: 8 })
-              .backgroundColor('#0D1117')
-              .borderRadius(10)
-            Row({ space: 10 }) {
-              Text('2 分钟内有效 · 输错 5 次作废')
-                .fontSize(11)
-                .fontColor('#8B9BB0')
-                .layoutWeight(1)
-              Button('取消发送')
-                .fontSize(12)
-                .backgroundColor('#3A1D1F')
-                .fontColor('#FF7B72')
-                .onClick(() => {
-                  this.bleQueue.cancel();
-                  this.bleQueueStatus = '';
-                  try {
-                    this.bridge.cancelOutboundPairing();
-                  } catch {
-                    // Ignore
-                  }
-                  if (this.directLink) {
-                    this.directLink.teardownTemporaryNetwork();
-                  }
-                  this.toastMessage = '已取消当前发送请求';
-                  this.refreshState();
-                })
-            }
-            .width('100%')
-          }
-          .width('100%')
-          .padding(14)
-          .borderRadius(12)
-          .backgroundColor('#17263A')
-        }
-
-        // Incoming 6-Digit PIN Entry Prompts
-        ForEach(this.pendingPairings, (p: PendingPairingView) => {
-          if (this.activeOutboundPin) {
-            Column({ space: 8 }) {
-              Text(`「${p.initiator_nickname}」也向你发起了连接请求`)
-                .fontSize(13)
-                .fontColor('#EEF3F8')
-                .width('100%')
-              Row({ space: 8 }) {
-                Button('取消我的发送，改为接收')
-                  .layoutWeight(1)
-                  .fontSize(12)
-                  .backgroundColor('#2F81F7')
-                  .onClick(() => {
-                    this.bleQueue.cancel();
-                    try {
-                      this.bridge.cancelOutboundPairing();
-                    } catch {
-                      // Ignore
-                    }
-                    if (this.directLink) {
-                      this.directLink.teardownTemporaryNetwork();
-                    }
-                    this.refreshState();
-                  })
-                Button('拒绝对方')
-                  .fontSize(12)
-                  .backgroundColor('#3A1D1F')
-                  .fontColor('#FF7B72')
-                  .onClick(async () => {
-                    if (p.session_id.startsWith('ble-') && this.directLink) {
-                      await this.directLink.rejectIncomingBlePin(p.session_id);
-                    } else {
-                      this.bridge.rejectPairing(p.session_id);
-                    }
-                    this.toastMessage = '已拒绝对方配对请求';
-                    this.refreshState();
-                  })
-              }
-              .width('100%')
-            }
-            .width('100%')
-            .padding(12)
-            .borderRadius(12)
-            .backgroundColor('#1C2531')
-          } else {
-            Column({ space: 8 }) {
-              Text(`${p.session_id.startsWith('ble-') ? '[蓝牙直连] ' : ''}「${p.initiator_nickname}」请求连接：${p.preview.summary || '文件'} (${this.formatBytes(p.preview.total_bytes)})`)
-                .fontSize(14)
-                .fontWeight(FontWeight.Medium)
-                .fontColor('#EEF3F8')
-              TextInput({ placeholder: '输入对方显示的 6 位数字配对码', text: this.pinInput })
-                .type(InputType.Number)
-                .maxLength(6)
-                .backgroundColor('#0D1117')
-                .fontColor('#FFFFFF')
-                .onChange((v: string) => {
-                  this.pinInput = v;
-                })
-              Row({ space: 8 }) {
-                Toggle({ type: ToggleType.Switch, isOn: this.pinTrustLongTerm })
-                  .onChange((on: boolean) => {
-                    this.pinTrustLongTerm = on;
-                  })
-                Text('长期信任此设备（下次免输码）')
-                  .fontSize(12)
-                  .fontColor('#8B9BB0')
-              }
-              Row({ space: 10 }) {
-                Button('确认连接')
-                  .layoutWeight(1)
-                  .backgroundColor('#2F81F7')
-                  .onClick(async () => {
-                    try {
-                      if (p.session_id.startsWith('ble-') && this.directLink) {
-                        await this.directLink.submitIncomingBlePin(p.session_id, this.pinInput, this.pinTrustLongTerm);
-                      } else {
-                        this.bridge.submitPairingPin(p.session_id, this.pinInput, this.pinTrustLongTerm);
-                      }
-                      this.pinInput = '';
-                      this.toastMessage = '已提交 6 位配对码，正在完成加密核验...';
-                      this.refreshState();
-                    } catch (e) {
-                      this.toastMessage = `配对码校验失败：${e instanceof Error ? e.message : String(e)}`;
-                    }
-                  })
-                Button('拒绝')
-                  .backgroundColor('#3A1D1F')
-                  .fontColor('#FF7B72')
-                  .onClick(async () => {
-                    try {
-                      if (p.session_id.startsWith('ble-') && this.directLink) {
-                        await this.directLink.rejectIncomingBlePin(p.session_id);
-                      } else {
-                        this.bridge.rejectPairing(p.session_id);
-                      }
-                    } catch {
-                      // Ignore
-                    }
-                    this.toastMessage = '已拒绝配对请求';
-                    this.refreshState();
-                  })
-              }
-              .width('100%')
-            }
-            .width('100%')
-            .padding(12)
-            .borderRadius(12)
-            .backgroundColor('#1C2531')
-          }
-        }, (p: PendingPairingView) => p.session_id)
-
-        // Incoming Transfer Confirmation Cards
-        ForEach(this.pendingIncoming, (req: PendingIncomingTransferView) => {
-          Column({ space: 8 }) {
-            Text(`「${req.peer_nickname}」发来：${req.relative_path} (${this.formatBytes(req.size_bytes)})`)
-              .fontSize(14)
-              .fontColor('#EEF3F8')
-            Row({ space: 10 }) {
-              Button('确认接收')
-                .layoutWeight(1)
-                .backgroundColor('#2EA043')
-                .onClick(() => {
-                  this.bridge.decideIncomingTransfer(req.request_id, true);
-                  this.toastMessage = `已同意接收 ${req.relative_path}`;
-                  this.refreshState();
-                })
-              Button('拒绝')
-                .backgroundColor('#3A1D1F')
-                .fontColor('#FF7B72')
-                .onClick(() => {
-                  this.bridge.decideIncomingTransfer(req.request_id, false);
-                  this.toastMessage = `已拒绝接收 ${req.relative_path}`;
-                  this.refreshState();
-                })
-            }
-            .width('100%')
-          }
-          .width('100%')
-          .padding(12)
-          .borderRadius(12)
-          .backgroundColor('#1C2531')
-        }, (r: PendingIncomingTransferView) => r.request_id)
-
-        // Trusted Devices Management Drawer
-        if (this.showTrustedPanel) {
-          Column({ space: 8 }) {
-            Text('已信任设备管理')
-              .fontSize(15)
-              .fontWeight(FontWeight.Medium)
-              .fontColor('#EEF3F8')
-            if (this.trustedPeers.length === 0) {
-              Text('暂无已信任设备')
-                .fontSize(12)
-                .fontColor('#8B9BB0')
-            }
-            ForEach(this.trustedPeers, (peer: TrustedPeerView) => {
-              Row({ space: 8 }) {
-                Column({ space: 4 }) {
-                  Text(peer.nickname)
-                    .fontSize(14)
-                    .fontColor('#EEF3F8')
-                  Row({ space: 6 }) {
-                    Toggle({ type: ToggleType.Switch, isOn: peer.auto_accept })
-                      .onChange((on: boolean) => {
-                        this.bridge.setPeerAutoAccept(peer.fingerprint, on);
-                        this.refreshState();
-                      })
-                    Text('免确认自动保存')
-                      .fontSize(11)
-                      .fontColor('#8B9BB0')
-                  }
-                }
-                .layoutWeight(1)
-                .alignItems(HorizontalAlign.Start)
-                Button('取消信任')
-                  .fontSize(12)
-                  .backgroundColor('#3A1D1F')
-                  .fontColor('#FF7B72')
-                  .onClick(() => {
-                    this.bridge.revokePeer(peer.fingerprint);
-                    this.refreshState();
-                  })
-              }
-              .width('100%')
-              .padding(8)
-              .borderRadius(8)
-              .backgroundColor('#1C2531')
-            }, (peer: TrustedPeerView) => peer.fingerprint)
-          }
-          .width('100%')
-          .padding(12)
-          .borderRadius(12)
-          .backgroundColor('#161D26')
-        }
-
-        // Send File Card
-        Column({ space: 10 }) {
-          Row({ space: 8 }) {
-            Text('发送文件（或从相册/文件管理直接分享）')
-              .fontSize(14)
-              .fontWeight(FontWeight.Medium)
-              .fontColor('#EEF3F8')
-              .layoutWeight(1)
-            if (this.selectedFiles.length > 0) {
-              Button('清空')
-                .fontSize(12)
-                .backgroundColor('#1C2531')
-                .onClick(() => {
-                  this.selectedFiles = [];
-                })
-            }
-          }
-          .width('100%')
-
-          Button('选择文件')
-            .width('100%')
-            .backgroundColor('#2F81F7')
-            .onClick(async () => {
-              try {
-                const picked = await pickFilesToSend();
-                if (picked.length > 0) {
-                  this.selectedFiles = [...this.selectedFiles, ...picked];
-                  this.toastMessage = `已选 ${this.selectedFiles.length} 个文件，点击下方设备即可发送`;
-                }
-              } catch (e) {
-                this.toastMessage = `选择文件取消：${String(e)}`;
-              }
-            })
-
-          ForEach(this.selectedFiles, (item: PickedFile) => {
-            Text(`• ${item.fileName}`)
-              .fontSize(12)
-              .fontColor('#79C0FF')
-              .width('100%')
-          }, (item: PickedFile) => item.uri)
-
-          Row({ space: 8 }) {
-            Toggle({ type: ToggleType.Switch, isOn: this.trustAfterPair })
-              .onChange((on: boolean) => {
-                this.trustAfterPair = on;
-              })
-            Text('首次配对后长期信任目标设备')
-              .fontSize(12)
-              .fontColor('#8B9BB0')
-          }
-        }
-        .width('100%')
-        .padding(12)
-        .borderRadius(12)
-        .backgroundColor('#161D26')
-
-        // Modular 3-List Device Panel (Connected / LAN / BLE + Mutually Exclusive Multi-Select)
-        DeviceListsPanel({
-          connectedPeers: this.directNetStatus.connectedPeers,
-          nearbyDevices: this.nearbyDevices,
-          blePeers: this.blePeers,
-          bleDiag: this.directNetStatus.bleDiag,
-          bleQueueStatus: this.bleQueueStatus,
-          onSendConnected: (peer: ConnectedPeerView) => {
-            this.sendToConnectedPeer(peer);
-          },
-          onDisconnectConnected: (peer: ConnectedPeerView) => {
-            if (this.directLink) {
-              this.directLink.disconnectConnectedPeer(peer);
-            }
-          },
-          onSendLan: (dev: DiscoveredDevice) => {
-            this.sendToDevice(dev);
-          },
-          onSendLanBatch: (devs: DiscoveredDevice[]) => {
-            this.sendToLanBatch(devs);
-          },
-          onSendBle: (peer: BleDiscoveredPeer) => {
-            this.sendToBlePeer(peer);
-          },
-          onSendBleBatch: (peers: BleDiscoveredPeer[]) => {
-            this.sendToBleBatch(peers);
-          }
-        })
-
-        // Live Transfer Tasks
-        Column({ space: 8 }) {
-          Text('传输任务')
-            .fontSize(14)
-            .fontWeight(FontWeight.Medium)
-            .fontColor('#EEF3F8')
-            .width('100%')
-          if (this.transfers.length === 0) {
-            Text('暂无传输任务')
-              .fontSize(12)
-              .fontColor('#8B9BB0')
-              .width('100%')
-          }
-          ForEach(this.transfers, (tx: LiveTransferView) => {
-            Column({ space: 6 }) {
-              Row() {
-                Text(`${tx.direction === 'upload' ? '发' : '收'} · ${tx.title}`)
-                  .fontSize(13)
-                  .fontColor('#EEF3F8')
-                  .layoutWeight(1)
-                Text(this.savedGalleryIds.includes(tx.transfer_id) ? '已存相册(ZTransfer)' : tx.status)
-                  .fontSize(11)
-                  .fontColor(this.savedGalleryIds.includes(tx.transfer_id) ? '#56D364' : '#8B9BB0')
-              }
-              .width('100%')
-              Progress({
-                value: tx.total_bytes > 0 ? Math.min(100, (tx.committed_bytes / tx.total_bytes) * 100) : 100,
-                total: 100,
-                type: ProgressType.Linear
-              })
-                .width('100%')
-              Row({ space: 8 }) {
-                Text(`${this.formatBytes(tx.committed_bytes)} / ${this.formatBytes(tx.total_bytes)}${tx.compression_saved_bytes > 1024 ? ' · 压缩省 ' + this.formatBytes(tx.compression_saved_bytes) : ''}`)
-                  .fontSize(11)
-                  .fontColor('#8B9BB0')
-                  .layoutWeight(1)
-
-                if (this.isPendingManualGallerySave(tx) && tx.final_path) {
-                  SaveButton({
-                    icon: SaveIconStyle.FULL_FILLED,
-                    text: SaveDescription.SAVE_TO_GALLERY,
-                    buttonType: ButtonType.Capsule
-                  })
-                    .height(28)
-                    .fontSize(11)
-                    .onClick(async (_event: ClickEvent, result: SaveButtonOnClickResult) => {
-                      if (result === SaveButtonOnClickResult.SUCCESS && tx.final_path) {
-                        const media = classifyStandaloneMedia(tx.title);
-                        if (media) {
-                          try {
-                            const ctx = getContext(this) as common.UIAbilityContext;
-                            const ok = await saveSingleMediaViaSaveButton(ctx, {
-                              transferId: tx.transfer_id,
-                              relativePath: tx.title,
-                              localPath: tx.final_path,
-                              media: media
-                            });
-                            if (ok) {
-                              this.savedGalleryIds = [...this.savedGalleryIds, tx.transfer_id];
-                              this.toastMessage = `已保存「${tx.title}」到系统相册（来源相册：ZTransfer）`;
-                            }
-                          } catch (err) {
-                            this.toastMessage = `保存相册失败：${String(err)}`;
-                          }
-                        }
-                      }
-                    })
-                }
-              }
-              .width('100%')
-            }
-            .width('100%')
-            .padding(10)
-            .borderRadius(10)
-            .backgroundColor('#1C2531')
-          }, (tx: LiveTransferView) => tx.transfer_id)
-        }
-        .width('100%')
-        .padding(12)
-        .borderRadius(12)
-        .backgroundColor('#161D26')
-
-        Text(this.toastMessage)
-          .fontSize(12)
-          .fontColor('#79C0FF')
-          .width('100%')
-          .padding(10)
-          .borderRadius(8)
-          .backgroundColor('#121920')
+        Row() {
+          this.navigationButton('home', '互传', $r('app.media.zt_exchange'), $r('app.media.zt_exchange_muted'))
+          this.navigationButton('history', '记录', $r('app.media.zt_history'), $r('app.media.zt_history_muted'))
+          this.navigationButton('settings', '设置', $r('app.media.zt_settings'), $r('app.media.zt_settings_muted'))
+        }.width('100%').padding({ top: 4, bottom: 6, left: 8, right: 8 }).backgroundColor($r('app.color.paper'))
+      }.width('100%').height('100%').backgroundColor($r('app.color.page'))
+      if (this.offer) {
+        this.offerCard(this.offer)
       }
-      .padding(14)
-      .width('100%')
-    }
-    .width('100%')
-    .height('100%')
-    .backgroundColor('#0E1318')
+      if (this.hasPrompt()) {
+        ConsentPanel({
+          requests: this.snap.pending_incoming_transfers, pins: this.snap.pending_pairings,
+          sending: this.snap.active_outbound_pin ? [this.snap.active_outbound_pin] : [],
+          location: this.snap.receive_dir === this.client?.inbox ? '应用内' : '下载目录',
+          now: this.now, issue: this.issue, submitting: this.submitting,
+          onDecision: (kind: string, id: string, pin: string, remember: boolean) =>
+            this.respond(kind, id, pin, remember)
+        })
+      }
+    }.width('100%').height('100%')
   }
 }

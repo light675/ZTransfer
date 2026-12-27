@@ -1,39 +1,73 @@
-# ZTransfer Real-Device Acceptance & Benchmark Plan (M3–M4)
+# Windows 与鸿蒙真机测试计划
 
-> **Important**: Linux loopback tests prove protocol, cryptography, and crash-recovery correctness ONLY. They MUST NEVER be reported as Wi-Fi throughput or as completion of M4 real-device acceptance.
+**当前范围**　0.8.8 支持同网发现、普通扫码、手机开热点后电脑自动加入，以及两个方向的手动建网流程。蓝牙原型保持冻结，以下均为待执行步骤。模拟器不能验证物理层建网、系统切网和真实射频性能。
 
-## 1. Prerequisites
+## 同网发现和自动加入
 
-1. **Windows PC**: Windows 10/11 with Wi-Fi + Bluetooth LE adapter; build `apps/windows/src-tauri` via `cargo build --release --manifest-path apps\windows\src-tauri\Cargo.toml`.
-2. **HarmonyOS NEXT Phone**: Developer Mode + USB Debugging enabled; run `scripts\build-harmony-rust-napi.ps1 -SdkRoot "E:\HuaWei\SDK"`, open `apps/harmony/` in DevEco Studio on Windows, apply local debug signing, and run on the physical phone.
-3. **No Shared-LAN Dependency**: Test both (a) same LAN and (b) isolated/separate networks (phone on cellular / different Wi-Fi, PC on campus Wi-Fi with AP isolation).
-4. **Dedicated Test Directory**: Generate 1 GB / 10 GB / 50 GB test files on-demand in a dedicated scratch folder with sufficient free space (do NOT commit test files to Git).
+1. 在允许设备互访的同一网络打开双方应用，等待设备列表。两端各发一次文件，核对首次配对和接收确认。确认未点普通码入口时首页不会主动展示二维码。若只一端能收到发现广播，检查定向答复和重复项。隐藏与仅限信任的设置应照常生效。
+2. 在可切网的电脑上点“显示热点码并自动加入”。先关窗，检查过期扫描结果不能触发自动切网。重新打开本次连接，让手机扫码并确认开启热点。检查名称相似的其他热点不会被选中，配对之前不能接收文件。确认已配对后双向试传并检查摘要。
+3. 分别验证扫描权限关闭、多个无线适配器、手机拒绝建组和热点不匹配。核对电脑未自动加入错误网络，且可以选择手动方案、结束会话。测试后恢复原来的设置。
 
-## 2. Mandatory Acceptance Matrix
+## “更多方式”下的手动连接
 
-| # | Scenario | Procedure | Pass Criteria |
-|---|---|---|---|
-| 1 | Near-field discovery & 3-tier visibility | Toggle `所有人可见` / `仅信任设备` / `不可见` on both sides; verify strangers cannot see `仅信任设备` / `不可见` | Discovery obeys all 3 modes over both LAN and BLE; connected peers move into「已连接设备」and disappear from discovery lists |
-| 2 | Router-less Direct-Link: HarmonyOS -> Windows | Separate networks; pick file/photo on HarmonyOS -> click Windows in「蓝牙发现设备」-> enter 6-digit PIN on Windows -> click「保存到默认目录」or「另存为...」 | HarmonyOS creates `DIRECT-ZT-*` P2P group; Windows joins via `wlanapi`, pulls file outbound (bypassing Public Firewall), verifies SHA-256;「另存为...」does not alter persisted default save dir |
-| 3 | Router-less Direct-Link: Windows -> HarmonyOS (Reverse-GATT + Role-Swap) | Separate networks; drag file/folder on Windows -> click HarmonyOS in「蓝牙发现设备」-> enter 6-digit PIN on HarmonyOS | Windows sets wakeup bit `0x10`; HarmonyOS reverse-connects GATT, hosts DHCP-backed P2P AP; Windows joins & uploads outbound; standalone media saves to Gallery `ZTransfer`, folders save to `Download/org.ztransfer.harmony/` |
-| 4 | Persistent default dir & smooth teardown | Change Windows default receive dir -> restart `ztransfer-windows.exe`; click「关闭直连」on HarmonyOS | Windows remembers custom default dir across restart; HarmonyOS UI remains responsive during P2P group teardown; Windows restores prior Wi-Fi |
-| 5 | Bidirectional 1 GB / 10 GB / 50 GB & adaptive Zstd | Transfer 1 GB / 10 GB / 50 GB (both incompressible `.mp4`/random and compressible text/logs/folders with empty dirs) | Independent `sha256sum` / `Get-FileHash` matches; empty dirs preserved; compressible batches show bytes saved without degrading total transfer time |
-| 6 | Disconnect + IP change at 10%, 50%, 95% | Drop Wi-Fi mid-transfer, reconnect (including with changed IP), resume | Task resumes by verified peer fingerprint + `transfer_id`; committed chunks are NOT retransmitted |
-| 7 | Multi-device & security isolation | Run two devices nearby; send conflicting chunk / wrong PIN 5x / reject transfer | 5 wrong PINs lock session; rejected transfer writes 0 bytes; Reverse-GATT send cannot be hijacked by another device's handshake |
-| 8 | Exception protection | Mutate source file mid-pause; fill target disk; pre-create colliding filename; cancel mid-transfer | Source mutation halts task; low disk pauses recoverably; colliding file renamed (`Name (1)`); cancel cleans only `.ztransfer-staging/` owned temp file |
+测试前分别记下两端已连接网络的类别。选择没有私人内容的测试文件，确认没有重要任务正在使用网络。两侧都同意后再切换。不得把二维码、临时密码、调试签名、原始 IP 或设备标识发到公共报告。
 
-## 3. Required Measurement Log Template
+1. 手机使用移动数据或独立 Wi-Fi，电脑连接另一网络。电脑选“发送到手机”。确认电脑开启临时热点后，手机拒绝加入一次，检查无文件发出且待选文件保留。重新扫码，手机确认加入并核对网络名称，电脑配对后选择手机，手机确认接收。确认接收位置和 SHA-256。
+2. 从不同网络开始，手机预选一个文件。电脑选“从手机接收”并生成码，此时电脑的 Wi-Fi 不应变化。手机扫码选“开启并发送”。手机显示已开启后，先在电脑取消切网，再单独确认加入。核对同一热点、电脑认证记录、接收确认和 SHA-256。再测未预选文件、两端隐藏设备和多无线网卡的场景。
+3. 记录每轮建立临时组、实际关联、获取地址、认证、确认及传输完成的耗时。分别测无网络、系统限制、已有个人热点、热点码过期、关闭弹窗重开、电脑切网超时、改扫普通码。普通码不得请求切换无线网络。热点密码应在隐藏、关闭、超时后消失。
+4. 传输时拔掉调试线，切入后台和锁屏分别记录。中途手动结束临时组，检查双方进度和可恢复任务。重新建立热点并认证原设备，继续传输后核对文件。结束时确认没有误关用户已有的 Wi-Fi 直连组、个人热点或清除原网络配置。
 
-Record every real-device run in sanitized form (no pairing secrets, passwords, or private paths):
+## 亮屏和状态恢复
 
-| Field | Value |
-|---|---|
-| Git Commit | `<commit-sha>` |
-| Phone Model & HarmonyOS Version | `<e.g. HUAWEI nova 14 Pro / HarmonyOS NEXT>` |
-| PC Model, Windows Version & Wi-Fi/BT NIC | `<e.g. ASUS TUF 6 Pro / Win11>` |
-| Link Mode & Wi-Fi Band | `<LAN / BLE Direct-Link (HarmonyOS P2P GO) · 5 GHz / 2.4 GHz>` |
-| Direction & Payload | `<HarmonyOS->Win / Win->HarmonyOS · file/folder size>` |
-| Discovery / Pairing / AP-Join / First-Chunk Latency (s) | `<t_disc / t_pair / t_link / t_first>` |
-| Total Elapsed Time (s) & Effective MB/s | `<wall-clock from Confirm Send to Verified File Openable>` |
-| Peak RSS Memory (Phone / PC) | `<MB>` |
-| Independent SHA-256 Match | `<PASS / FAIL>` |
+1. 重新打开已安装的同版应用。在没有传输时确认「传输时保持亮屏」默认关闭。保持系统自动息屏时间不变，记录当前值。选择不含隐私数据、传输时间足以覆盖一个息屏周期的样本。
+2. 在手机设置中手动开启亮屏。让手机保持前台，分别测试收和发。确认传输期间卡片显示「亮屏中」，是否实际保持点亮，是否出现权限或省电提示。传输完成或暂停后检查标记消失，系统原有自动锁屏可继续。重新打开应用检查开关恢复默认。
+3. 有任务时切到其他应用再返回、锁屏再解锁。核对重新显示的进度是否属于原任务，是否有回退、重复请求或错误覆盖。界面提示进度延迟时可以刷新状态，不要重新发送。若后台任务确实被系统停止，按原任务续传，记录有效复用量和最终摘要。
+4. 记录系统版本、应用版本、连接方向、耗电模式及当次操作。区分亮屏标记、实际屏幕点亮和后台是否能传输。模拟器界面检查只能确认第一项。
+
+## 第一次试用，约五分钟
+
+1. 先退出旧版电脑程序。保留旧应用和需要续传的文件。使用来自本机构建、已验签并授权给测试手机的调试包覆盖安装。确认两端版本、电脑接收目录和手机保存位置。若调试签名不匹配，请保留原应用并记录错误码。
+2. 连接同一 Wi-Fi，打开两端应用，保持手机亮屏。另测普通码时，点电脑的“同网未发现？显示普通码”，再点手机的“扫一扫”扫描新二维码。分别试一次常规尺寸和放大显示。若摄像头无法识别，可改用粘贴口令。两者都要求网络互通。连接超时时可改用手机热点，务必确认电脑已连接该热点，再在电脑端刷新二维码。每次使用新口令。
+3. 电脑新建空的测试目录，准备一个小图片、一个空文件和含中文、空格、同名子文件及空子目录的目录。只用无隐私内容。向手机发图片，拒收一次再重新发送，确认接收位置和可打开性。
+4. 手机从记录点“加入发送”，选电脑，电脑用“另存到…”接收。原件和返回件运行 `Get-FileHash -Algorithm SHA256 -LiteralPath <文件路径>` 并比较。另存位置不能影响下一次默认目录。
+5. 试发目录和手机系统分享。检查同名文件的旧副本未被覆盖。手机分别试应用内与下载目录。图库保存需要用户单独操作。遇到问题记录界面文字、方向和时间。
+
+## 区分配对和传输故障
+
+先确认设备版本。需要现场分析时，手机“设置”打开“实时传输日志”，在应用本次运行中重现，查看脱敏的 ZTransferStats 行。若权限或日志工具不可用，一并记录两端提示与操作时间。先验收不带文件的配对，再验收已认证设备之间的双向传输。
+
+- 两端临时分别连不同网络，确认超时提示不表示对方已拒收。再让电脑加入手机热点，确认电脑当前网络后生成新码。
+- 关闭配对窗口或使口令到期，旧口令不能再用。切换网络时，原二维码及放大窗口应失效。重新生成前不应展示旧内容。
+- 有多个网卡时仍应优先保留当前可用的 Wi-Fi 地址。通过身份核验后才允许传输，错误身份不能通过。
+
+## 验收条件
+
+两端各用专用测试目录。确认目标可用空间，包括暂存、最终导出和回传副本。按需生成，禁止在日常使用的磁盘上主动耗尽空间。网络切换、休眠或中断只操作测试设备与测试任务。不要记录私钥、口令、真实文件名、设备序列号或私人路径。
+
+| 组别 | 操作 | 通过条件 |
+| --- | --- | --- |
+| 局域网发现 | 两端轮流切换所有人、仅信任、隐藏。测多网卡、重名设备和两个候选设备 | 未授权的设备无法新建受限配对。已连接设备不在附近重复出现。手工扫码与公开可见性分开验证 |
+| 身份与授权 | 测配对拒绝、过期口令、已用口令、五次错误 PIN、撤销信任、临时及永久配对、自动接收 | 无意外接收。失败会话受限。重启后临时授权失效。长期信任及自动接收符合双方操作 |
+| 双向吞吐 | 每个方向分别测 1、10、50 GB 的随机数据和可压缩样本。另测多级目录、大量小文件和空目录 | 每份文件独立 SHA-256 相等，条目与相对路径一致。记录有效速度、压缩收益和内存峰值 |
+| 断网与恢复 | 每种大小、方向和故障单独建任务。分别在 10%、50%、95% 断网、换 IP、休眠唤醒、锁屏、重启应用、两端退出再开 | 恢复原任务且最终仅一份成品。按已验证的持久化块和回执继续，分开记录重发、未确认和损坏数据 |
+| 异常与清理 | 测源文件变更、临时文件损坏、空间不足、重名、取消、丢弃、清除记录、授权失效 | 不覆盖既有文件，不把错误任务显示为成功。能说明失败原因。只移除已核实归属的未完成数据 |
+| 文件夹和媒体 | 测系统选择器、系统分享、文件夹入口、再次发送、应用内导出、另存到图库 | 名称、层级和内容一致。选择后取消无额外发送。图库副本由用户主动授权 |
+| 不同网络，热点码 | 按上面两种方向分别执行，双方确认切网 | 分开记录临时组、加入、地址、认证、传输、结束。手动补救与全自动关联分开记录 |
+| 不同网络，手动热点 | 先分处两个网络。手动建立热点并连接，重新配对，双向互传 | 明确记录人工步骤，不计入自动建链 |
+| 原版自动直连，冻结 | 不共享路由器，蓝牙发现、反向 GATT 唤醒、角色交换、鸿蒙建立临时网络、电脑加入、双向传输，结束后恢复网络 | 分别核验三档可见性、双向触发、角色与网络归属、DHCP、保存位置和退出恢复。当前未启用，独立记为未执行 |
+
+## 每次试验记录
+
+| 字段 | 填写内容 |
+| --- | --- |
+| 版本 | 时间、提交及本地变更标识、程序 SHA-256、调试包版本与是否覆盖安装 |
+| 硬件 | 手机型号、系统版本、电脑型号、Windows 版本、网卡及驱动 |
+| 链路 | 局域网或热点、频段、距离、是否隔离、干扰条件、换网过程 |
+| 样本 | 方向、类别、总字节数、文件数、目录数、接收位置、可用空间 |
+| 时间 | 发现、配对、入网、首块、确认发送至可打开的总秒数、接收确认后秒数 |
+| 吞吐与资源 | 用户数据字节数 ÷ 总秒数 ÷ 1,000,000 得到 MB/s。另记传输字节、两端峰值内存、CPU、异常发热 |
+| 故障与恢复 | 目标与实际进度、故障点、重连时间、继续至完成时间、已复用字节、重传字节、重试次数 |
+| 一致性 | 两端独立 SHA-256、文件和目录核对、成品份数、未完成数据、界面结果 |
+| 结论 | 通过、失败、受阻或未执行。记录错误原文及最短复现步骤 |
+
+同条件至少记录三轮才比较稳定速度，保留原始值和中位数。一次试传能验证这个样本。完整验收以矩阵逐项结果为准。

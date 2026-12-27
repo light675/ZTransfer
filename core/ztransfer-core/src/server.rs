@@ -1,8 +1,14 @@
 // Copyright 2026 ZTransfer Contributors
 // SPDX-License-Identifier: Apache-2.0
 
+mod batches;
+mod chunks;
+use chunks::handle_put_chunk;
+mod discard;
+mod links;
+mod phases;
 use crate::compression::{
-    decode_payload, unpack_small_file_bundle, CompressionAlgo, HDR_COMPRESSION, HDR_RAW_LENGTH,
+    decode_payload, unpack_view, CompressionAlgo, HDR_COMPRESSION, HDR_RAW_LENGTH,
     MAX_BUNDLE_RAW_BYTES,
 };
 use crate::crypto::{
@@ -15,34 +21,34 @@ use crate::pake::{
     PairFinishRequest, PairFinishResponse, PairSessionState, PairStartRequest, PairStartResponse,
     PairingManager,
 };
-use crate::path_safety::{
-    create_safe_empty_dir, resolve_safe_destination, resolve_safe_folder_root,
-    validate_relative_path,
-};
+use crate::path_safety::{create_safe_empty_dir, resolve_safe_folder_root, validate_relative_path};
 use crate::protocol::{
-    BundleAckResponse, CancelRequest, CancelResponse, ChunkAckResponse, CompletePullRequest,
-    CompletePullResponse, ConflictPolicy, FileManifest, FinalizeRequest, FinalizeResponse,
-    HealthResponse, OffersListResponse, ProposeBatchRequest, ProposeBatchResponse,
-    ProposeTransferRequest, ProposeTransferResponse, RespondOfferRequest, RespondOfferResponse,
-    TransferDirection, TransferStatus, TransferStatusResponse, HDR_AUTH, HDR_CHUNK_SHA256,
-    HDR_FILE_VERSION, HDR_LENGTH, HDR_OFFSET, PROTOCOL_VERSION,
+    BundleAckResponse, CancelResponse, ChunkAckResponse, CompletePullRequest, CompletePullResponse,
+    FileManifest, FinalizeRequest, FinalizeResponse, HealthResponse, OffersListResponse,
+    ProposeBatchRequest, ProposeBatchResponse, ProposeTransferRequest, ProposeTransferResponse,
+    RespondOfferRequest, RespondOfferResponse, StopRequest, TransferDirection, TransferStatus,
+    TransferStatusResponse, HDR_AUTH, HDR_CHUNK_SHA256, HDR_FILE_VERSION, HDR_LENGTH, HDR_OFFSET,
+    PROTOCOL_VERSION,
 };
-use crate::storage::{
-    atomic_commit_file, build_file_manifest, check_disk_space, compute_file_sha256,
-    open_staging_file, read_chunk_at, sha256_bytes, staging_temp_path, write_all_at,
-};
+use crate::qr_pair::{derive_qr_session_secret, QrPairRequest, QrPairResponse, QrPairingManager};
+use crate::storage::{read_chunk_at, sha256_bytes};
 use crate::store::{BatchRecord, PairedPeer, StateStore, TransferRecord};
+pub use batches::rewrite_batch_rel_path;
+use batches::{handle_propose_batch, handle_put_bundle};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+pub use links::ConnectedPeer;
+pub(crate) use links::Links;
+use phases::{Phase, Phases};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -61,19 +67,22 @@ pub enum AcceptPolicy {
     RejectAll(String),
     Callback(AcceptDecisionCallback),
     CallbackWithDir(AcceptDecisionWithDirCallback),
+    Interactive(crate::consent::ConsentQueue),
 }
 
 impl AcceptPolicy {
-    fn decide(
+    async fn decide(
         &self,
         manifest: &FileManifest,
         peer_fp: &str,
+        transfer: &str,
     ) -> std::result::Result<Option<PathBuf>, String> {
         match self {
             Self::AutoAccept => Ok(None),
             Self::RejectAll(reason) => Err(reason.clone()),
             Self::Callback(cb) => cb(manifest, peer_fp).map(|()| None),
             Self::CallbackWithDir(cb) => cb(manifest, peer_fp),
+            Self::Interactive(queue) => queue.ask(manifest, peer_fp, transfer).await,
         }
     }
 }
@@ -91,20 +100,27 @@ pub struct ServerConfig {
 
 #[derive(Clone)]
 struct ServerState {
+    phases: Phases,
     receive_dir: Arc<RwLock<PathBuf>>,
-    transfer_save_dirs: Arc<Mutex<HashMap<String, PathBuf>>>,
+    payload_slots: Arc<tokio::sync::Semaphore>,
+    verification_slots: Arc<tokio::sync::Semaphore>,
     identity: DeviceIdentity,
     nickname: Arc<RwLock<String>>,
     store: StateStore,
     accept_policy: AcceptPolicy,
     fault_injector: FaultInjector,
     pairing: PairingManager,
+    qr_pairing: QrPairingManager,
 }
 
 /// Handle to a running background ZTransfer server.
 pub struct RunningServer {
+    inbox: Arc<ServerState>,
+    pub(crate) phases: Phases,
+    pub(crate) links: Links,
     pub local_addr: SocketAddr,
     pub pairing: PairingManager,
+    pub qr_pairing: QrPairingManager,
     receive_dir: Arc<RwLock<PathBuf>>,
     nickname: Arc<RwLock<String>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
@@ -124,6 +140,7 @@ impl RunningServer {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
+        self.links.shutdown();
         let _ = self.join_handle.await;
     }
 }
@@ -134,37 +151,54 @@ impl RunningServer {
 /// strictly require the verified client certificate fingerprint to exist in `StateStore`.
 pub async fn start_server(config: ServerConfig) -> Result<RunningServer> {
     std::fs::create_dir_all(&config.receive_dir)?;
-    let tls_cfg = build_dynamic_mtls_server_config(&config.identity)?;
+    let mut tls_cfg = build_dynamic_mtls_server_config(&config.identity)?;
+    Arc::make_mut(&mut tls_cfg).alpn_protocols =
+        vec![links::RETURN_ALPN.to_vec(), b"http/1.1".to_vec()];
     let acceptor = TlsAcceptor::from(tls_cfg);
 
     let listener = TcpListener::bind(config.bind_addr).await?;
     let local_addr = listener.local_addr()?;
 
     let pairing = PairingManager::new();
+    pairing.accept_new_pins(!matches!(
+        config.store.get_setting("visibility")?.as_deref(),
+        Some("trusted_only" | "invisible")
+    ));
+    let qr_pairing = QrPairingManager::new();
     let receive_dir = Arc::new(RwLock::new(config.receive_dir));
     let nickname = Arc::new(RwLock::new(config.identity.display_name.clone()));
 
+    let phases = Phases::default();
     let state = Arc::new(ServerState {
+        phases: phases.clone(),
         receive_dir: receive_dir.clone(),
-        transfer_save_dirs: Arc::new(Mutex::new(HashMap::new())),
+        payload_slots: Arc::new(tokio::sync::Semaphore::new(3)),
+        verification_slots: Arc::new(tokio::sync::Semaphore::new(2)),
         identity: config.identity,
         nickname: nickname.clone(),
         store: config.store,
         accept_policy: config.accept_policy,
         fault_injector: config.fault_injector,
         pairing: pairing.clone(),
+        qr_pairing: qr_pairing.clone(),
     });
 
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
+    let inbox = state.clone();
+    let links = Links::new(state.clone(), local_addr.port());
+    let inbound = links.clone();
     let join_handle = tokio::spawn(async move {
+        let mut clients = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 _ = &mut shutdown_rx => {
+                    inbound.shutdown();
                     tracing::info!("ZTransfer server shutting down");
                     break;
                 }
-                accept_res = listener.accept() => {
+                _ = clients.join_next(), if !clients.is_empty() => {},
+                accept_res = listener.accept(), if clients.len()<48 => {
                     let (tcp_stream, remote_addr) = match accept_res {
                         Ok(pair) => pair,
                         Err(err) => {
@@ -172,12 +206,15 @@ pub async fn start_server(config: ServerConfig) -> Result<RunningServer> {
                             continue;
                         }
                     };
+                    let inbound=inbound.clone();
                     let acceptor = acceptor.clone();
                     let state = state.clone();
-                    tokio::spawn(async move {
-                        let tls_stream = match acceptor.accept(tcp_stream).await {
-                            Ok(s) => s,
-                            Err(err) => {
+                    clients.spawn(async move {
+                        let _=crate::transport::configure_stream(&tcp_stream);
+                        let tls_stream = match tokio::time::timeout(std::time::Duration::from_secs(8),acceptor.accept(tcp_stream)).await {
+                            Ok(Ok(s)) => s,
+                            Err(_) => return,
+                            Ok(Err(err)) => {
                                 tracing::warn!(%remote_addr, %err, "mTLS handshake rejected");
                                 return;
                             }
@@ -192,6 +229,12 @@ pub async fn start_server(config: ServerConfig) -> Result<RunningServer> {
                                 }
                             }
                         };
+                        if tls_stream.get_ref().1.alpn_protocol()==Some(links::RETURN_ALPN){
+                            if let Err(e)=inbound.accept(tls_stream,peer_fp,remote_addr).await{
+                                tracing::debug!(%e,"return channel closed");
+                            }
+                            return;
+                        }
                         let io = TokioIo::new(tls_stream);
                         let svc = service_fn(move |req: Request<Incoming>| {
                             let state = state.clone();
@@ -200,7 +243,7 @@ pub async fn start_server(config: ServerConfig) -> Result<RunningServer> {
                                 Ok::<_, std::convert::Infallible>(handle_request(state, peer_fp, req).await)
                             }
                         });
-                        if let Err(err) = http1::Builder::new().serve_connection(io, svc).await {
+                        if let Err(err) = http1::Builder::new().timer(hyper_util::rt::TokioTimer::new()).header_read_timeout(std::time::Duration::from_secs(40)).serve_connection(io, svc).await {
                             tracing::debug!(%remote_addr, %err, "HTTP connection closed");
                         }
                     });
@@ -210,8 +253,12 @@ pub async fn start_server(config: ServerConfig) -> Result<RunningServer> {
     });
 
     Ok(RunningServer {
+        inbox,
+        phases,
+        links,
         local_addr,
         pairing,
+        qr_pairing,
         receive_dir,
         nickname,
         shutdown_tx: Some(shutdown_tx),
@@ -251,8 +298,15 @@ async fn dispatch_request(
         (&Method::POST, ["api", "v1", "pair", session_id, "poll"]) => {
             return handle_pair_poll(state, peer_fp, session_id).await;
         }
+        (&Method::POST, ["api", "v1", "pair", session_id, "cancel"]) => {
+            state.pairing.cancel_by_initiator(session_id, peer_fp)?;
+            return json_response(StatusCode::OK, &true);
+        }
         (&Method::POST, ["api", "v1", "pair", session_id, "finish"]) => {
             return handle_pair_finish(state, peer_fp, session_id, req).await;
+        }
+        (&Method::POST, ["api", "v1", "pair", "qr"]) => {
+            return handle_pair_qr(state, peer_fp, req).await;
         }
         _ => {}
     }
@@ -289,7 +343,10 @@ async fn dispatch_request(
             handle_finalize(state, &paired_peer, transfer_id, req).await
         }
         (Method::POST, ["api", "v1", "transfers", transfer_id, "cancel"]) => {
-            handle_cancel(state, &paired_peer, transfer_id, req).await
+            handle_cancel(state, &paired_peer, transfer_id, req, false).await
+        }
+        (Method::POST, ["api", "v1", "batches", batch_id, "cancel"]) => {
+            handle_cancel(state, &paired_peer, batch_id, req, true).await
         }
         (Method::POST, ["api", "v1", "batches", "propose"]) => {
             handle_propose_batch(state, &paired_peer, req).await
@@ -366,13 +423,14 @@ async fn handle_pair_finish(
         .pairing
         .finish(session_id, peer_fp, &fin_req.confirm_a_hex)?;
 
+    let trusted = completed.trust_long_term && fin_req.trust_long_term;
     state.store.upsert_paired_peer(&PairedPeer {
         peer_fingerprint: completed.peer_fingerprint,
         display_name: completed.peer_nickname,
         session_id: completed.session_id.clone(),
         session_secret: completed.session_secret,
         paired_at: now_unix_secs(),
-        trusted: completed.trust_long_term,
+        trusted,
         auto_accept: false,
         default_save_dir: None,
     })?;
@@ -382,7 +440,48 @@ async fn handle_pair_finish(
         &PairFinishResponse {
             session_id: completed.session_id,
             state: PairSessionState::Completed,
-            trusted_by_responder: completed.trust_long_term,
+            trusted_by_responder: trusted,
+        },
+    )
+}
+
+async fn handle_pair_qr(
+    state: Arc<ServerState>,
+    peer_fp: &str,
+    req: Request<Incoming>,
+) -> Result<Response<Full<Bytes>>> {
+    let body = read_body_bytes(req, 16 * 1024).await?;
+    let qr_req: QrPairRequest = serde_json::from_slice(&body)?;
+    let now = now_unix_secs();
+    let tok = state.qr_pairing.consume_token(&qr_req.token_hex, now)?;
+    let session_secret =
+        derive_qr_session_secret(&tok.token_bytes, peer_fp, &state.identity.fingerprint);
+    let trusted = qr_req.trust_long_term && tok.trust_long_term;
+    let display_name = if qr_req.initiator_nickname.trim().is_empty() {
+        "扫码设备".to_string()
+    } else {
+        crate::discovery::device_name(&qr_req.initiator_nickname)
+    };
+
+    state.store.upsert_paired_peer(&PairedPeer {
+        peer_fingerprint: peer_fp.to_string(),
+        display_name,
+        session_id: tok.session_id.clone(),
+        session_secret,
+        paired_at: now,
+        trusted,
+        auto_accept: false,
+        default_save_dir: None,
+    })?;
+
+    let responder_nickname = state.nickname.read().unwrap().clone();
+    json_response(
+        StatusCode::OK,
+        &QrPairResponse {
+            session_id: tok.session_id,
+            responder_fingerprint: state.identity.fingerprint.clone(),
+            responder_nickname,
+            trusted_by_responder: trusted,
         },
     )
 }
@@ -410,16 +509,28 @@ fn require_auth(
     )
 }
 
-fn effective_receive_dir(
-    state: &ServerState,
-    peer: &PairedPeer,
-    transfer_or_batch_id: Option<&str>,
-) -> PathBuf {
-    if let Some(id) = transfer_or_batch_id {
-        if let Some(dir) = state.transfer_save_dirs.lock().unwrap().get(id) {
-            return dir.clone();
+impl ServerState {
+    // A pairing may have been revoked while a prompt, body or lock was
+    // pending. Re-check at the point of use, not only at HTTP dispatch.
+    fn validate_session(&self, peer: &PairedPeer) -> Result<()> {
+        if self
+            .store
+            .get_paired_peer(&peer.peer_fingerprint)?
+            .is_none_or(|current| current.session_id != peer.session_id)
+        {
+            return Err(CoreError::AuthInvalidOrExpired(
+                "配对已变更，请重新连接".into(),
+            ));
         }
+        Ok(())
     }
+}
+
+fn transfer_dir(record: &TransferRecord) -> Result<PathBuf> {
+    Ok(record.stage_root()?.to_owned())
+}
+
+fn effective_receive_dir(state: &ServerState, peer: &PairedPeer) -> PathBuf {
     if peer.trusted && peer.auto_accept {
         if let Some(custom) = &peer.default_save_dir {
             if !custom.trim().is_empty() {
@@ -431,20 +542,7 @@ fn effective_receive_dir(
 }
 
 async fn read_body_bytes(req: Request<Incoming>, max_bytes: usize) -> Result<Bytes> {
-    let collected = req
-        .into_body()
-        .collect()
-        .await
-        .map_err(|e| CoreError::Transport(format!("failed reading HTTP body: {e}")))?;
-    let bytes = collected.to_bytes();
-    if bytes.len() > max_bytes {
-        return Err(CoreError::InvalidChunkBounds(format!(
-            "request body {} exceeds max {} bytes",
-            bytes.len(),
-            max_bytes
-        )));
-    }
-    Ok(bytes)
+    crate::transport::read_bounded(req.into_body(), max_bytes).await
 }
 
 async fn handle_propose(
@@ -455,7 +553,7 @@ async fn handle_propose(
     let peer_fp = peer.peer_fingerprint.as_str();
     let headers = req.headers().clone();
     let body = read_body_bytes(req, 1024 * 1024).await?;
-    let propose: ProposeTransferRequest = serde_json::from_slice(&body)?;
+    let mut propose: ProposeTransferRequest = serde_json::from_slice(&body)?;
 
     if propose.protocol_version != PROTOCOL_VERSION {
         return Err(CoreError::InvalidState(format!(
@@ -478,30 +576,101 @@ async fn handle_propose(
         TransferDirection::Upload,
     )?;
 
+    crate::batch::validate_id(&propose.transfer_id)?;
+    let _parent = if let Some(id) = &propose.batch_id {
+        crate::batch::validate_id(id)?;
+        // Lock ordering must be strict even for invalid input.
+        if !propose.transfer_id.starts_with(&format!("{id}-f")) {
+            return Err(CoreError::InvalidState("子任务编号无效".into()));
+        }
+        Some(state.store.lock_task(id).await)
+    } else {
+        None
+    };
+    let _guard = state.store.lock_task(&propose.transfer_id).await;
+    state.validate_session(peer)?;
     propose.manifest.validate()?;
     let _ = validate_relative_path(&propose.manifest.relative_path)?;
+    let member_dir = if let Some(bid) = &propose.batch_id {
+        let (dir, path) = state.store.approved_member(bid, peer_fp, &propose)?;
+        propose.manifest.relative_path = path;
+        Some(dir)
+    } else {
+        None
+    };
 
     if let Some(existing) = state.store.get_transfer(&propose.transfer_id)? {
-        if existing.peer_fingerprint != peer_fp {
+        if existing.peer_fingerprint != peer_fp
+            || existing.direction != TransferDirection::Upload
+            || existing.manifest.relative_path != propose.manifest.relative_path
+        {
             return Err(CoreError::AuthInvalidOrExpired(
                 "transfer belongs to a different peer".into(),
             ));
         }
-        if existing.manifest.file_version_hash != propose.manifest.file_version_hash {
-            state.store.update_status(
-                &propose.transfer_id,
-                TransferStatus::SourceChanged,
-                Some("source file version mismatch on resume"),
-            )?;
+        if existing.status == TransferStatus::Rejected {
+            return Err(CoreError::TransferRejected(
+                "该接收任务已取消，请重新发送".into(),
+            ));
+        }
+        if state.store.child_parent(&propose.transfer_id)? != propose.batch_id {
+            return Err(CoreError::AuthInvalidOrExpired("本文件不属于该任务".into()));
+        }
+        if existing.manifest != propose.manifest {
+            if existing.status != TransferStatus::Completed {
+                state.store.update_status(
+                    &propose.transfer_id,
+                    TransferStatus::SourceChanged,
+                    Some("source file version mismatch on resume"),
+                )?;
+            }
             return Err(CoreError::SourceFileChanged(
                 "incoming file version does not match existing transfer".into(),
             ));
         }
+        let store = state.store.clone();
+        let slot = state
+            .verification_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| CoreError::Cancelled)?;
+        let phase = state.phases.start(
+            propose.batch_id.as_deref().unwrap_or(&propose.transfer_id),
+            Phase::Checking.for_file(propose.batch_id.is_some(), existing.manifest.size_bytes),
+        );
+        let expected = if propose.batch_id.is_none() {
+            existing.committed_bytes
+        } else {
+            0
+        };
+        let (existing, _guard) = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            (
+                store.inspect_resume(existing, |bytes| phase.read_bytes(bytes, expected)),
+                _guard,
+            )
+        })
+        .await
+        .map_err(|e| CoreError::InvalidState(format!("恢复检查失败，{e}")))?;
+        let existing = existing?;
         let committed_chunks = state.store.get_committed_chunks(&propose.transfer_id)?;
-        let sample_hashes = state
-            .store
-            .get_sample_committed_hashes(&propose.transfer_id)?;
+        let hashes = state.store.committed_hashes(&propose.transfer_id)?;
+        let mut summary = crate::protocol::ResumeDigest::new();
+        for entry in &hashes {
+            summary.append(entry.chunk_index, &entry.sha256);
+        }
+        let sample_hashes = if hashes.len() > 3 {
+            vec![
+                hashes[0].clone(),
+                hashes[hashes.len() / 2].clone(),
+                hashes[hashes.len() - 1].clone(),
+            ]
+        } else {
+            hashes
+        };
         let resp = ProposeTransferResponse {
+            committed_set_sha256: Some(summary.finish()),
             accepted: existing.status != TransferStatus::Rejected,
             transfer_id: existing.transfer_id,
             status: existing.status,
@@ -516,51 +685,55 @@ async fn handle_propose(
         return json_response(StatusCode::OK, &resp);
     }
 
-    // Trusted peer with per-device auto_accept bypasses UI confirmation prompt (while keeping
-    // disk-space check, path safety, and non-overwriting rename policy intact!).
-    let mut override_dir: Option<PathBuf> = None;
-    if !(peer.trusted && peer.auto_accept) {
-        match state.accept_policy.decide(&propose.manifest, peer_fp) {
-            Ok(dir) => override_dir = dir,
-            Err(reason) => return Err(CoreError::TransferRejected(reason)),
-        }
-    }
-
-    if let Some(dir) = override_dir {
-        std::fs::create_dir_all(&dir)?;
+    let recv_dir = if let Some(dir) = member_dir {
+        dir
+    } else if peer.trusted && peer.auto_accept {
+        effective_receive_dir(&state, peer)
+    } else {
         state
-            .transfer_save_dirs
-            .lock()
-            .unwrap()
-            .insert(propose.transfer_id.clone(), dir);
-    }
-
-    let recv_dir = effective_receive_dir(&state, peer, Some(&propose.transfer_id));
-    state
-        .fault_injector
-        .trigger(FaultPoint::SimulatedDiskFull, None)?;
-    check_disk_space(&recv_dir, propose.manifest.size_bytes)?;
-
-    let temp_path = staging_temp_path(&recv_dir, &propose.transfer_id)?;
-    let _ = open_staging_file(&temp_path)?;
-
-    let record = TransferRecord {
-        transfer_id: propose.transfer_id.clone(),
-        direction: TransferDirection::Upload,
-        peer_fingerprint: peer_fp.to_string(),
-        manifest: propose.manifest.clone(),
-        conflict_policy: propose.conflict_policy,
-        status: TransferStatus::InProgress,
-        committed_bytes: 0,
-        temp_path: temp_path.to_string_lossy().to_string(),
-        candidate_final_path: None,
-        final_path: None,
-        final_sha256: None,
-        last_error: None,
+            .accept_policy
+            .decide(&propose.manifest, peer_fp, &propose.transfer_id)
+            .await
+            .map_err(CoreError::TransferRejected)?
+            .unwrap_or_else(|| effective_receive_dir(&state, peer))
     };
-    state.store.create_transfer(&record)?;
+    state.validate_session(peer)?;
+    let prepared = (|| -> Result<()> {
+        std::fs::create_dir_all(&recv_dir)?;
+        state
+            .fault_injector
+            .trigger(FaultPoint::SimulatedDiskFull, None)?;
+        state.store.check_receive_space(
+            &recv_dir,
+            propose.manifest.size_bytes,
+            propose.manifest.size_bytes,
+        )?;
+        let record = TransferRecord {
+            transfer_id: propose.transfer_id.clone(),
+            direction: TransferDirection::Upload,
+            peer_fingerprint: peer_fp.to_string(),
+            manifest: propose.manifest.clone(),
+            conflict_policy: propose.conflict_policy,
+            status: TransferStatus::InProgress,
+            committed_bytes: 0,
+            temp_path: String::new(),
+            candidate_final_path: None,
+            final_path: None,
+            final_sha256: None,
+            last_error: None,
+        };
+        state
+            .store
+            .begin_receive(record, propose.batch_id.as_deref(), &recv_dir)?;
+        Ok(())
+    })();
+    if let (Some(id), Err(error)) = (propose.batch_id.as_deref(), &prepared) {
+        state.store.interrupt_batch(id, error)?;
+    }
+    prepared?;
 
     let resp = ProposeTransferResponse {
+        committed_set_sha256: None,
         accepted: true,
         transfer_id: propose.transfer_id,
         status: TransferStatus::InProgress,
@@ -584,7 +757,7 @@ async fn handle_status(
         .store
         .get_transfer(transfer_id)?
         .ok_or_else(|| CoreError::TransferNotFound(transfer_id.to_string()))?;
-    if record.peer_fingerprint != peer_fp {
+    if record.peer_fingerprint != peer_fp || record.direction != TransferDirection::Upload {
         return Err(CoreError::AuthInvalidOrExpired(
             "transfer belongs to a different peer".into(),
         ));
@@ -604,194 +777,6 @@ async fn handle_status(
         final_sha256: record.final_sha256,
         final_path: record.final_path,
         last_error: record.last_error,
-    };
-    json_response(StatusCode::OK, &resp)
-}
-
-async fn handle_put_chunk(
-    state: Arc<ServerState>,
-    peer: &PairedPeer,
-    transfer_id: &str,
-    chunk_index: u64,
-    req: Request<Incoming>,
-) -> Result<Response<Full<Bytes>>> {
-    let peer_fp = peer.peer_fingerprint.as_str();
-    let headers = req.headers().clone();
-    require_auth(
-        peer,
-        &headers,
-        transfer_id,
-        peer_fp,
-        &state.identity.fingerprint,
-        TransferDirection::Upload,
-    )?;
-
-    let record = state
-        .store
-        .get_transfer(transfer_id)?
-        .ok_or_else(|| CoreError::TransferNotFound(transfer_id.to_string()))?;
-    if record.peer_fingerprint != peer_fp {
-        return Err(CoreError::AuthInvalidOrExpired(
-            "transfer belongs to a different peer".into(),
-        ));
-    }
-    if record.status == TransferStatus::Completed {
-        let resp = ChunkAckResponse {
-            transfer_id: transfer_id.to_string(),
-            chunk_index,
-            committed: true,
-            already_committed: true,
-            committed_bytes: record.committed_bytes,
-        };
-        return json_response(StatusCode::OK, &resp);
-    }
-    if record.status == TransferStatus::SourceChanged || record.status == TransferStatus::Rejected {
-        return Err(CoreError::InvalidState(format!(
-            "cannot accept chunk in status {:?}",
-            record.status
-        )));
-    }
-
-    let hdr_version = header_str(&headers, HDR_FILE_VERSION)?;
-    if hdr_version != record.manifest.file_version_hash {
-        state.store.update_status(
-            transfer_id,
-            TransferStatus::SourceChanged,
-            Some("chunk file_version_hash mismatch"),
-        )?;
-        return Err(CoreError::SourceFileChanged(
-            "chunk file_version_hash does not match transfer".into(),
-        ));
-    }
-
-    let (expected_offset, expected_raw_len) = record.manifest.chunk_bounds(chunk_index)?;
-    let hdr_offset: u64 = header_str(&headers, HDR_OFFSET)?
-        .parse()
-        .map_err(|_| CoreError::InvalidChunkBounds("invalid X-ZTransfer-Offset".into()))?;
-    let hdr_len: u32 = header_str(&headers, HDR_LENGTH)?
-        .parse()
-        .map_err(|_| CoreError::InvalidChunkBounds("invalid X-ZTransfer-Length".into()))?;
-    let expected_sha = header_str(&headers, HDR_CHUNK_SHA256)?.to_string();
-
-    let algo = headers
-        .get(HDR_COMPRESSION)
-        .and_then(|v| v.to_str().ok())
-        .map(CompressionAlgo::parse)
-        .transpose()?
-        .unwrap_or(CompressionAlgo::None);
-
-    let declared_raw_len: u32 = headers
-        .get(HDR_RAW_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| {
-            s.parse::<u32>()
-                .map_err(|_| CoreError::InvalidChunkBounds("invalid X-ZTransfer-Raw-Length".into()))
-        })
-        .transpose()?
-        .unwrap_or(hdr_len);
-
-    if hdr_offset != expected_offset || declared_raw_len != expected_raw_len {
-        return Err(CoreError::InvalidChunkBounds(format!(
-            "expected offset={expected_offset} raw_len={expected_raw_len}, got offset={hdr_offset} raw_len={declared_raw_len}"
-        )));
-    }
-
-    let max_wire = (expected_raw_len as usize).saturating_add(4096);
-    let wire_body = read_body_bytes(req, max_wire).await?;
-    if wire_body.len() != hdr_len as usize {
-        return Err(CoreError::InvalidChunkBounds(format!(
-            "wire body length {} != declared X-ZTransfer-Length {}",
-            wire_body.len(),
-            hdr_len
-        )));
-    }
-
-    // Decompress (if zstd) and verify SHA-256 of the RAW uncompressed chunk bytes!
-    let raw_bytes = tokio::task::spawn_blocking(move || {
-        decode_payload(algo, &wire_body, expected_raw_len as usize)
-    })
-    .await
-    .map_err(|e| CoreError::Transport(format!("decompress task failed: {e}")))??;
-
-    let actual_sha = sha256_bytes(&raw_bytes);
-    if actual_sha != expected_sha {
-        return Err(CoreError::ChecksumMismatch(format!(
-            "chunk {chunk_index} digest mismatch: expected {expected_sha}, got {actual_sha}"
-        )));
-    }
-
-    // Check SQLite BEFORE touching the staging temp file so a conflicting chunk NEVER
-    // overwrites previously committed valid bytes on disk!
-    if let Some((prev_sha, committed_bytes)) = state
-        .store
-        .get_committed_chunk_sha(transfer_id, chunk_index)?
-    {
-        if prev_sha != actual_sha {
-            return Err(CoreError::ChunkConflict(format!(
-                "chunk {chunk_index} already committed with different digest"
-            )));
-        }
-        return json_response(
-            StatusCode::OK,
-            &ChunkAckResponse {
-                transfer_id: transfer_id.to_string(),
-                chunk_index,
-                committed: true,
-                already_committed: true,
-                committed_bytes,
-            },
-        );
-    }
-
-    let recv_dir = effective_receive_dir(&state, peer, Some(transfer_id));
-    if let Err(err) = state
-        .fault_injector
-        .trigger(FaultPoint::SimulatedDiskFull, Some(chunk_index))
-        .and_then(|()| check_disk_space(&recv_dir, u64::from(expected_raw_len)))
-    {
-        let _ = state.store.update_status(
-            transfer_id,
-            TransferStatus::PausedInsufficientStorage,
-            Some(&err.to_string()),
-        );
-        return Err(err);
-    }
-
-    state
-        .fault_injector
-        .trigger(FaultPoint::BeforeTempWrite, Some(chunk_index))?;
-
-    let temp_path = PathBuf::from(&record.temp_path);
-    let fi = state.fault_injector.clone();
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        let file = open_staging_file(&temp_path)?;
-        write_all_at(&file, expected_offset, &raw_bytes)?;
-        fi.trigger(FaultPoint::AfterTempWriteBeforeFsync, Some(chunk_index))?;
-        file.sync_data()?;
-        fi.trigger(FaultPoint::AfterFsyncBeforeDbCommit, Some(chunk_index))?;
-        Ok(())
-    })
-    .await
-    .map_err(|e| CoreError::Transport(format!("blocking write task failed: {e}")))??;
-
-    let (already_committed, committed_bytes) = state.store.record_committed_chunk(
-        transfer_id,
-        chunk_index,
-        expected_offset,
-        expected_raw_len,
-        &actual_sha,
-    )?;
-
-    state
-        .fault_injector
-        .trigger(FaultPoint::AfterDbCommitBeforeAck, Some(chunk_index))?;
-
-    let resp = ChunkAckResponse {
-        transfer_id: transfer_id.to_string(),
-        chunk_index,
-        committed: true,
-        already_committed,
-        committed_bytes,
     };
     json_response(StatusCode::OK, &resp)
 }
@@ -816,16 +801,23 @@ async fn handle_finalize(
     let body = read_body_bytes(req, 64 * 1024).await?;
     let fin_req: FinalizeRequest = serde_json::from_slice(&body)?;
 
+    let _guard = state.store.lock_task(transfer_id).await;
+    state.validate_session(peer)?;
     let record = state
         .store
         .get_transfer(transfer_id)?
         .ok_or_else(|| CoreError::TransferNotFound(transfer_id.to_string()))?;
-    if record.peer_fingerprint != peer_fp {
+    if record.peer_fingerprint != peer_fp || record.direction != TransferDirection::Upload {
         return Err(CoreError::AuthInvalidOrExpired(
             "transfer belongs to a different peer".into(),
         ));
     }
 
+    if fin_req.expected_size_bytes != record.manifest.size_bytes {
+        return Err(CoreError::InvalidChunkBounds(
+            "完成回执的文件长度不匹配".into(),
+        ));
+    }
     if record.status == TransferStatus::Completed {
         let final_sha = record.final_sha256.clone().unwrap_or_default();
         if final_sha != fin_req.expected_file_sha256 {
@@ -843,51 +835,66 @@ async fn handle_finalize(
         return json_response(StatusCode::OK, &resp);
     }
 
-    if fin_req.expected_size_bytes != record.manifest.size_bytes {
-        return Err(CoreError::InvalidChunkBounds(format!(
-            "finalize size {} != manifest size {}",
-            fin_req.expected_size_bytes, record.manifest.size_bytes
-        )));
+    if record.status != TransferStatus::InProgress {
+        return Err(CoreError::InvalidState(
+            "当前任务状态不允许交付，请先恢复".into(),
+        ));
     }
 
     let temp_path = PathBuf::from(&record.temp_path);
 
-    if !temp_path.exists() {
-        if let Some(cand_str) = &record.candidate_final_path {
-            let cand_path = PathBuf::from(cand_str);
-            if cand_path.exists() {
-                let (cand_size, cand_sha) =
-                    tokio::task::spawn_blocking(move || compute_file_sha256(&cand_path))
-                        .await
-                        .map_err(|e| CoreError::Transport(format!("hash task failed: {e}")))??;
-                if cand_size == record.manifest.size_bytes
-                    && cand_sha == fin_req.expected_file_sha256
-                {
-                    let cand_path_ref = PathBuf::from(cand_str);
-                    state
-                        .store
-                        .mark_completed(transfer_id, &cand_path_ref, &cand_sha)?;
-                    let resp = FinalizeResponse {
-                        transfer_id: transfer_id.to_string(),
-                        status: TransferStatus::Completed,
-                        final_sha256: cand_sha,
-                        final_path: cand_str.clone(),
-                        already_completed: true,
-                    };
-                    return json_response(StatusCode::OK, &resp);
-                }
+    let verify_slot = state
+        .verification_slots
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| CoreError::Cancelled)?;
+    let batch_id = state.store.child_parent(transfer_id)?;
+    let phase = state.phases.start(
+        batch_id.as_deref().unwrap_or(transfer_id),
+        Phase::Verifying.for_file(batch_id.is_some(), record.manifest.size_bytes),
+    );
+
+    if !temp_path
+        .try_exists()
+        .map_err(CoreError::from)
+        .inspect_err(|err| state.store.receive_failed(transfer_id, err))?
+    {
+        let worker = state.clone();
+        let task_id = transfer_id.to_string();
+        let hash = fin_req.expected_file_sha256;
+        let recovered = tokio::task::spawn_blocking(move || -> Result<FinalizeResponse> {
+            let _lock = _guard;
+            let _slot = verify_slot;
+            let _publishing = phase;
+            if let Some(path) = worker
+                .store
+                .recover_moved(&record, &hash)
+                .inspect_err(|err| worker.store.receive_failed(&task_id, err))?
+            {
+                return Ok(FinalizeResponse {
+                    transfer_id: task_id,
+                    status: TransferStatus::Completed,
+                    final_sha256: hash,
+                    final_path: path.to_string_lossy().into_owned(),
+                    already_completed: true,
+                });
             }
-        }
-        state.store.update_status(
-            transfer_id,
-            TransferStatus::CorruptedTemp,
-            Some("temporary staging file missing during finalize"),
-        )?;
-        return Err(CoreError::TempFileCorrupted(
-            "temporary staging file missing during finalize".into(),
-        ));
+            let problem = "temporary staging file missing during finalize";
+            worker
+                .store
+                .update_status(&task_id, TransferStatus::CorruptedTemp, Some(problem))?;
+            Err(CoreError::TempFileCorrupted(problem.into()))
+        })
+        .await
+        .map_err(|e| CoreError::InvalidState(format!("恢复交付失败，{e}")))??;
+        return json_response(StatusCode::OK, &recovered);
     }
 
+    let part = state
+        .store
+        .owned_stage(transfer_id, &temp_path)
+        .inspect_err(|err| state.store.receive_failed(transfer_id, err))?;
     let committed = state.store.get_committed_chunks(transfer_id)?;
     if committed.len() as u64 != record.manifest.total_chunks {
         return Err(CoreError::InvalidState(format!(
@@ -897,11 +904,23 @@ async fn handle_finalize(
         )));
     }
 
-    let temp_for_hash = temp_path.clone();
-    let (actual_size, actual_sha) =
-        tokio::task::spawn_blocking(move || compute_file_sha256(&temp_for_hash))
-            .await
-            .map_err(|e| CoreError::Transport(format!("finalize hash task failed: {e}")))??;
+    let verifier = state.store.clone();
+    let task = record.transfer_id.clone();
+    let expected = if batch_id.is_none() {
+        record.manifest.size_bytes
+    } else {
+        0
+    };
+    let ((actual_size, actual_sha), verify_slot, _guard, phase) =
+        tokio::task::spawn_blocking(move || {
+            let hash = crate::storage::hash_with_progress(part, None, |done| {
+                phase.read_bytes(done, expected)
+            })
+            .inspect_err(|err| verifier.receive_failed(&task, err))?;
+            Ok::<_, CoreError>((hash, verify_slot, _guard, phase))
+        })
+        .await
+        .map_err(|e| CoreError::Transport(format!("finalize hash task failed: {e}")))??;
 
     if actual_size != record.manifest.size_bytes || actual_sha != fin_req.expected_file_sha256 {
         let msg = format!(
@@ -914,35 +933,19 @@ async fn handle_finalize(
         return Err(CoreError::TempFileCorrupted(msg));
     }
 
-    let recv_dir = effective_receive_dir(&state, peer, Some(transfer_id));
-    let dest_path = resolve_safe_destination(
-        &recv_dir,
-        &record.manifest.relative_path,
-        record.conflict_policy,
-    )?;
-
-    state
-        .store
-        .set_candidate_final_path(transfer_id, &dest_path)?;
-
-    let temp_for_commit = temp_path.clone();
-    let dest_for_commit = dest_path.clone();
-    tokio::task::spawn_blocking(move || atomic_commit_file(&temp_for_commit, &dest_for_commit))
-        .await
-        .map_err(|e| CoreError::Transport(format!("atomic commit task failed: {e}")))??;
-
-    state
-        .fault_injector
-        .trigger(FaultPoint::AfterFileCommitBeforeFinalizeDb, None)?;
-
-    state
-        .store
-        .mark_completed(transfer_id, &dest_path, &actual_sha)?;
-    state.transfer_save_dirs.lock().unwrap().remove(transfer_id);
-
-    state
-        .fault_injector
-        .trigger(FaultPoint::AfterFinalizeDbBeforeAck, None)?;
+    let worker = state.clone();
+    state.validate_session(peer)?;
+    let digest = actual_sha.clone();
+    let dest_path = tokio::task::spawn_blocking(move || {
+        let _slot = verify_slot;
+        let _publishing = phase;
+        let _lock = _guard;
+        worker
+            .store
+            .publish_transfer(&record, &digest, &worker.fault_injector)
+    })
+    .await
+    .map_err(|e| CoreError::InvalidState(format!("保存失败，{e}")))??;
 
     let resp = FinalizeResponse {
         transfer_id: transfer_id.to_string(),
@@ -959,6 +962,7 @@ async fn handle_cancel(
     peer: &PairedPeer,
     transfer_id: &str,
     req: Request<Incoming>,
+    batch: bool,
 ) -> Result<Response<Full<Bytes>>> {
     let peer_fp = peer.peer_fingerprint.as_str();
     let headers = req.headers().clone();
@@ -971,326 +975,102 @@ async fn handle_cancel(
         TransferDirection::Upload,
     )?;
     let body = read_body_bytes(req, 16 * 1024).await?;
-    let cancel_req: CancelRequest = serde_json::from_slice(&body)?;
+    let StopRequest {
+        cancel: cancel_req,
+        source_changed,
+    } = serde_json::from_slice(&body)?;
+    if source_changed && cancel_req.discard_partial {
+        return Err(CoreError::InvalidState(
+            "源文件变更通知不能同时清理已接收数据".into(),
+        ));
+    }
+    crate::batch::validate_id(transfer_id)?;
+    state.validate_session(peer)?;
+    if batch && cancel_req.discard_partial {
+        return Err(CoreError::InvalidState(
+            "发送端不能清理已收到的文件夹".into(),
+        ));
+    }
+    if let AcceptPolicy::Interactive(queue) = &state.accept_policy {
+        if queue.withdraw(&peer.session_id, peer_fp, transfer_id) {
+            return json_response(
+                StatusCode::OK,
+                &CancelResponse {
+                    transfer_id: transfer_id.to_owned(),
+                    status: TransferStatus::PausedCancelled,
+                    temp_cleaned: false,
+                },
+            );
+        }
+    }
 
+    let _guard = state.store.lock_task(transfer_id).await;
+    state.validate_session(peer)?;
+    if batch {
+        let status = state
+            .store
+            .pause_batch(transfer_id, peer_fp, source_changed)?;
+        return json_response(
+            StatusCode::OK,
+            &CancelResponse {
+                transfer_id: transfer_id.to_owned(),
+                status,
+                temp_cleaned: false,
+            },
+        );
+    }
     let record = state
         .store
         .get_transfer(transfer_id)?
         .ok_or_else(|| CoreError::TransferNotFound(transfer_id.to_string()))?;
-    if record.peer_fingerprint != peer_fp {
+    if record.peer_fingerprint != peer_fp || record.direction != TransferDirection::Upload {
         return Err(CoreError::AuthInvalidOrExpired(
             "transfer belongs to a different peer".into(),
         ));
     }
 
-    let recv_dir = effective_receive_dir(&state, peer, Some(transfer_id));
+    if record.status == TransferStatus::Rejected {
+        return json_response(
+            StatusCode::OK,
+            &CancelResponse {
+                transfer_id: transfer_id.to_owned(),
+                status: TransferStatus::Rejected,
+                temp_cleaned: false,
+            },
+        );
+    }
+    let recv_dir = transfer_dir(&record)?;
     let temp_cleaned = if cancel_req.discard_partial && record.status != TransferStatus::Completed {
         state.store.safe_cleanup_temp_file(transfer_id, &recv_dir)?
     } else {
         false
     };
-    state.transfer_save_dirs.lock().unwrap().remove(transfer_id);
-    if record.status != TransferStatus::Completed {
+    let status = if temp_cleaned {
+        TransferStatus::Rejected
+    } else if !matches!(
+        record.status,
+        TransferStatus::InProgress | TransferStatus::Proposed
+    ) {
+        record.status
+    } else if source_changed {
         state.store.update_status(
             transfer_id,
-            TransferStatus::PausedCancelled,
-            Some("cancelled by peer"),
+            TransferStatus::SourceChanged,
+            Some("源文件已改变，请让发送方重新发送"),
         )?;
-    }
+        TransferStatus::SourceChanged
+    } else {
+        state
+            .store
+            .update_status(transfer_id, TransferStatus::PausedCancelled, None)?;
+        TransferStatus::PausedCancelled
+    };
     let resp = CancelResponse {
         transfer_id: transfer_id.to_string(),
-        status: TransferStatus::PausedCancelled,
+        status,
         temp_cleaned,
     };
     json_response(StatusCode::OK, &resp)
-}
-
-async fn handle_propose_batch(
-    state: Arc<ServerState>,
-    peer: &PairedPeer,
-    req: Request<Incoming>,
-) -> Result<Response<Full<Bytes>>> {
-    let peer_fp = peer.peer_fingerprint.as_str();
-    let headers = req.headers().clone();
-    let body = read_body_bytes(req, 2 * 1024 * 1024).await?;
-    let propose: ProposeBatchRequest = serde_json::from_slice(&body)?;
-
-    require_auth(
-        peer,
-        &headers,
-        &propose.batch_id,
-        peer_fp,
-        &state.identity.fingerprint,
-        TransferDirection::Upload,
-    )?;
-
-    if let Some(existing) = state.store.get_batch(&propose.batch_id)? {
-        if existing.peer_fingerprint != peer_fp {
-            return Err(CoreError::AuthInvalidOrExpired(
-                "batch belongs to a different peer".into(),
-            ));
-        }
-        let committed_bundles = state.store.get_committed_bundles(&propose.batch_id)?;
-        return json_response(
-            StatusCode::OK,
-            &ProposeBatchResponse {
-                accepted: true,
-                batch_id: existing.batch_id,
-                resolved_root_folder: existing.resolved_root_folder,
-                committed_bundles,
-                empty_dirs_created: 0,
-                reason: None,
-            },
-        );
-    }
-
-    let mut override_dir: Option<PathBuf> = None;
-    if !(peer.trusted && peer.auto_accept) {
-        let synthetic_manifest = FileManifest {
-            relative_path: propose
-                .top_level_folder
-                .clone()
-                .unwrap_or_else(|| format!("{} 个文件", propose.total_files)),
-            size_bytes: propose.total_bytes,
-            mtime_unix_ns: 0,
-            chunk_size: crate::protocol::DEFAULT_CHUNK_SIZE,
-            total_chunks: propose.total_bundles,
-            head_sha256: String::new(),
-            tail_sha256: String::new(),
-            file_version_hash: propose.batch_id.clone(),
-        };
-        match state.accept_policy.decide(&synthetic_manifest, peer_fp) {
-            Ok(dir) => override_dir = dir,
-            Err(reason) => return Err(CoreError::TransferRejected(reason)),
-        }
-    }
-
-    if let Some(dir) = override_dir {
-        std::fs::create_dir_all(&dir)?;
-        state
-            .transfer_save_dirs
-            .lock()
-            .unwrap()
-            .insert(propose.batch_id.clone(), dir);
-    }
-
-    let recv_dir = effective_receive_dir(&state, peer, Some(&propose.batch_id));
-
-    check_disk_space(&recv_dir, propose.total_bytes)?;
-
-    let resolved_root = match &propose.top_level_folder {
-        Some(orig) => {
-            let (resolved_name, _) =
-                resolve_safe_folder_root(&recv_dir, orig, propose.conflict_policy)?;
-            Some(resolved_name)
-        }
-        None => None,
-    };
-
-    // Recreate all empty directories verbatim (rewriting top-level folder if renamed!).
-    let mut created = 0usize;
-    for dir in &propose.empty_dirs {
-        let mapped = rewrite_batch_rel_path(
-            dir,
-            propose.top_level_folder.as_deref(),
-            resolved_root.as_deref(),
-        );
-        let _ = create_safe_empty_dir(&recv_dir, &mapped)?;
-        created += 1;
-    }
-
-    state.store.create_batch(&BatchRecord {
-        batch_id: propose.batch_id.clone(),
-        peer_fingerprint: peer_fp.to_string(),
-        original_root_folder: propose.top_level_folder,
-        resolved_root_folder: resolved_root.clone(),
-        total_files: propose.total_files,
-        total_bytes: propose.total_bytes,
-        total_bundles: propose.total_bundles,
-        status: TransferStatus::InProgress,
-    })?;
-
-    json_response(
-        StatusCode::OK,
-        &ProposeBatchResponse {
-            accepted: true,
-            batch_id: propose.batch_id,
-            resolved_root_folder: resolved_root,
-            committed_bundles: Vec::new(),
-            empty_dirs_created: created,
-            reason: None,
-        },
-    )
-}
-
-async fn handle_put_bundle(
-    state: Arc<ServerState>,
-    peer: &PairedPeer,
-    batch_id: &str,
-    bundle_index: u64,
-    req: Request<Incoming>,
-) -> Result<Response<Full<Bytes>>> {
-    let peer_fp = peer.peer_fingerprint.as_str();
-    let headers = req.headers().clone();
-    require_auth(
-        peer,
-        &headers,
-        batch_id,
-        peer_fp,
-        &state.identity.fingerprint,
-        TransferDirection::Upload,
-    )?;
-
-    let batch = state
-        .store
-        .get_batch(batch_id)?
-        .ok_or_else(|| CoreError::TransferNotFound(batch_id.to_string()))?;
-    if batch.peer_fingerprint != peer_fp {
-        return Err(CoreError::AuthInvalidOrExpired(
-            "batch belongs to a different peer".into(),
-        ));
-    }
-
-    let expected_raw_len: usize = header_str(&headers, HDR_RAW_LENGTH)?
-        .parse()
-        .map_err(|_| CoreError::InvalidChunkBounds("invalid raw length".into()))?;
-    if expected_raw_len as u64 > MAX_BUNDLE_RAW_BYTES * 2 {
-        return Err(CoreError::InvalidChunkBounds(
-            "bundle raw size exceeds safety limit".into(),
-        ));
-    }
-    let expected_sha = header_str(&headers, HDR_CHUNK_SHA256)?.to_string();
-    let algo = headers
-        .get(HDR_COMPRESSION)
-        .and_then(|v| v.to_str().ok())
-        .map(CompressionAlgo::parse)
-        .transpose()?
-        .unwrap_or(CompressionAlgo::None);
-
-    let wire = read_body_bytes(req, expected_raw_len + 8192).await?;
-    let raw = tokio::task::spawn_blocking(move || decode_payload(algo, &wire, expected_raw_len))
-        .await
-        .map_err(|e| CoreError::Transport(format!("bundle decode failed: {e}")))??;
-
-    let actual_sha = sha256_bytes(&raw);
-    if actual_sha != expected_sha {
-        return Err(CoreError::ChecksumMismatch(
-            "bundle SHA-256 mismatch".into(),
-        ));
-    }
-
-    // Check SQLite BEFORE unpacking/writing files so bundle replays NEVER create duplicate renamed copies!
-    if let Some((prev_sha, prev_files)) = state
-        .store
-        .get_committed_bundle_sha(batch_id, bundle_index)?
-    {
-        if prev_sha != actual_sha {
-            return Err(CoreError::ChunkConflict(format!(
-                "bundle {bundle_index} already committed with different digest"
-            )));
-        }
-        return json_response(
-            StatusCode::OK,
-            &BundleAckResponse {
-                batch_id: batch_id.to_string(),
-                bundle_index,
-                files_committed: prev_files as usize,
-                already_committed: true,
-            },
-        );
-    }
-
-    let entries = tokio::task::spawn_blocking(move || unpack_small_file_bundle(&raw))
-        .await
-        .map_err(|e| CoreError::Transport(format!("bundle unpack failed: {e}")))??;
-
-    let recv_dir = effective_receive_dir(&state, peer, Some(batch_id));
-    let orig_root = batch.original_root_folder.clone();
-    let resolved_root = batch.resolved_root_folder.clone();
-    let files_count = entries.len();
-
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        for entry in entries {
-            let mapped = rewrite_batch_rel_path(
-                &entry.relative_path,
-                orig_root.as_deref(),
-                resolved_root.as_deref(),
-            );
-            let dest = resolve_safe_destination(&recv_dir, &mapped, ConflictPolicy::Rename)?;
-            write_small_file_atomic(&dest, &entry.bytes)?;
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|e| CoreError::Transport(format!("bundle write failed: {e}")))??;
-
-    let already = state.store.record_committed_bundle(
-        batch_id,
-        bundle_index,
-        files_count as u64,
-        expected_raw_len as u64,
-        &actual_sha,
-    )?;
-
-    json_response(
-        StatusCode::OK,
-        &BundleAckResponse {
-            batch_id: batch_id.to_string(),
-            bundle_index,
-            files_committed: files_count,
-            already_committed: already,
-        },
-    )
-}
-
-/// Write a small bundle entry via a temporary sibling file (`sync_data` + atomic rename)
-/// so an interrupted write never leaves a truncated file at `dest`.
-fn write_small_file_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp_name = format!(".ztransfer-small-{}.part", uuid::Uuid::new_v4().simple());
-    let tmp_path = dest
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(tmp_name);
-    let write_res = (|| -> Result<()> {
-        let f = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp_path)?;
-        write_all_at(&f, 0, bytes)?;
-        f.sync_data()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    if let Err(err) = atomic_commit_file(&tmp_path, dest) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    Ok(())
-}
-
-pub fn rewrite_batch_rel_path(
-    rel: &str,
-    orig_root: Option<&str>,
-    resolved_root: Option<&str>,
-) -> String {
-    match (orig_root, resolved_root) {
-        (Some(orig), Some(res)) if orig != res => {
-            if rel == orig {
-                res.to_string()
-            } else if let Some(rest) = rel.strip_prefix(&format!("{orig}/")) {
-                format!("{res}/{rest}")
-            } else {
-                rel.to_string()
-            }
-        }
-        _ => rel.to_string(),
-    }
 }
 
 async fn handle_list_offers(
@@ -1378,38 +1158,41 @@ async fn handle_get_offer_chunk(
         )));
     }
 
-    let src_path = offer.source_path.clone();
-    let rel_path = offer.manifest.relative_path.clone();
-    let chunk_size = offer.manifest.chunk_size;
-    let current_manifest =
-        tokio::task::spawn_blocking(move || build_file_manifest(&src_path, &rel_path, chunk_size))
-            .await
-            .map_err(|e| CoreError::Transport(format!("manifest check failed: {e}")))??;
-
-    if current_manifest.file_version_hash != offer.manifest.file_version_hash {
+    let _slot = state.payload_slots.acquire().await.unwrap();
+    let (offset, len) = offer.manifest.chunk_bounds(chunk_index)?;
+    let src = offer.source_path;
+    let manifest = offer.manifest.clone();
+    let compress = headers
+        .get("x-ztransfer-accept-compression")
+        .is_some_and(|v| v == "zstd");
+    let result = tokio::task::spawn_blocking(move || -> Result<_> {
+        crate::storage::check_source_version(&src, &manifest)?;
+        let raw = read_chunk_at(&src, offset, len as usize)?;
+        let sha = sha256_bytes(&raw);
+        if compress {
+            let mut codec =
+                crate::compression::AdaptiveCompressor::for_path(&manifest.relative_path);
+            let payload = codec.encode_owned(raw, None);
+            Ok((payload.wire_bytes, payload.algo, sha))
+        } else {
+            Ok((raw, CompressionAlgo::None, sha))
+        }
+    })
+    .await
+    .map_err(|e| CoreError::Transport(format!("读取发送文件失败，{e}")))?;
+    if matches!(result, Err(CoreError::SourceFileChanged(_))) {
         state
             .store
             .update_pull_offer_status(transfer_id, TransferStatus::SourceChanged)?;
-        return Err(CoreError::SourceFileChanged(
-            "offered source file changed before pull chunk read".into(),
-        ));
     }
-
-    let (offset, len) = offer.manifest.chunk_bounds(chunk_index)?;
-    let src_for_read = offer.source_path.clone();
-    let data =
-        tokio::task::spawn_blocking(move || read_chunk_at(&src_for_read, offset, len as usize))
-            .await
-            .map_err(|e| CoreError::Transport(format!("chunk read task failed: {e}")))??;
-    let chunk_sha = sha256_bytes(&data);
-
+    let (data, algo, chunk_sha) = result?;
     let mut resp = Response::builder()
         .status(StatusCode::OK)
         .header(http::header::CONTENT_TYPE, "application/octet-stream")
         .header(HDR_OFFSET, offset.to_string())
-        .header(HDR_LENGTH, len.to_string())
+        .header(HDR_LENGTH, data.len().to_string())
         .header(HDR_RAW_LENGTH, len.to_string())
-        .header(HDR_COMPRESSION, CompressionAlgo::None.as_str())
+        .header(HDR_COMPRESSION, algo.as_str())
         .header(HDR_CHUNK_SHA256, chunk_sha)
         .header(HDR_FILE_VERSION, offer.manifest.file_version_hash)
         .body(Full::new(Bytes::from(data)))

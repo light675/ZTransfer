@@ -110,6 +110,26 @@ pub fn compute_trusted_tag(session_secret: &[u8; 32], time_slot: i64) -> String 
     hex::encode(&out[..12])
 }
 
+/// Device labels are rendered in consent prompts. Keep the display
+/// single-line, bounded and independent of formatting controls.
+pub(crate) fn device_name(raw: &str) -> String {
+    let label=raw.trim().chars().filter(|ch|!ch.is_control() &&
+        !matches!(ch, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'|'\u{feff}'))
+        .take(32).collect::<String>();
+    if label.trim().is_empty() {
+        "未命名设备".into()
+    } else {
+        label.trim().into()
+    }
+}
+
+pub(crate) fn local_unicast(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => v.is_private() || v.is_link_local() || v.is_loopback(),
+        IpAddr::V6(v) => v.is_loopback() || v.is_unique_local() || v.is_unicast_link_local(),
+    }
+}
+
 /// Build an outbound discovery beacon obeying `VisibilityMode`.
 /// Returns `None` when `VisibilityMode::Invisible`.
 pub fn build_beacon(
@@ -165,7 +185,18 @@ pub fn evaluate_beacon(
     trusted_peers: &[PairedPeer],
     now_unix: i64,
 ) -> Option<DiscoveredDevice> {
-    if beacon.v != 2 || beacon.ephemeral_id == local_ephemeral_id || beacon.https_port == 0 {
+    if beacon.v != 2
+        || beacon.ephemeral_id == local_ephemeral_id
+        || beacon.https_port == 0
+        || !local_unicast(sender_ip)
+        || beacon.mode == VisibilityMode::Invisible
+        || beacon.ephemeral_id.is_empty()
+        || beacon.ephemeral_id.len() > 64
+        || !beacon
+            .ephemeral_id
+            .bytes()
+            .all(|v| v.is_ascii_alphanumeric() || v == b'-' || v == b'_')
+    {
         return None;
     }
     let slot = now_unix / TRUSTED_TAG_SLOT_SECS;
@@ -183,8 +214,8 @@ pub fn evaluate_beacon(
 
     match (beacon.mode, matched_peer) {
         (_, Some(peer)) => Some(DiscoveredDevice {
-            id: format!("trusted:{}", &peer.peer_fingerprint[..16]),
-            nickname: peer.display_name.clone(),
+            id: format!("trusted:{}", peer.peer_fingerprint.get(..16)?),
+            nickname: device_name(&peer.display_name),
             host: sender_ip.to_string(),
             port: beacon.https_port,
             trusted: true,
@@ -193,10 +224,7 @@ pub fn evaluate_beacon(
         }),
         (VisibilityMode::Everyone, None) => Some(DiscoveredDevice {
             id: format!("ephem:{}", beacon.ephemeral_id),
-            nickname: beacon
-                .nickname
-                .clone()
-                .unwrap_or_else(|| "附近设备".to_string()),
+            nickname: device_name(beacon.nickname.as_deref().unwrap_or("附近设备")),
             host: sender_ip.to_string(),
             port: beacon.https_port,
             trusted: false,
@@ -208,139 +236,17 @@ pub fn evaluate_beacon(
     }
 }
 
-/// Enumerate active non-loopback, non-link-local IPv4 interfaces on this device.
-#[cfg(unix)]
-pub fn enumerate_local_ipv4_interfaces() -> Vec<LocalIpv4Interface> {
-    let mut out = Vec::new();
-    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
-    if unsafe { libc::getifaddrs(&mut ifap) } != 0 || ifap.is_null() {
-        return out;
-    }
-    let mut cur = ifap;
-    while !cur.is_null() {
-        let ifa = unsafe { &*cur };
-        cur = ifa.ifa_next;
-        let flags = ifa.ifa_flags as i32;
-        let is_up = (flags & libc::IFF_UP) != 0;
-        let is_loopback = (flags & libc::IFF_LOOPBACK) != 0;
-        if !is_up || is_loopback || ifa.ifa_addr.is_null() {
-            continue;
-        }
-        let sa_family = unsafe { (*ifa.ifa_addr).sa_family } as i32;
-        if sa_family != libc::AF_INET {
-            continue;
-        }
-        let sin = unsafe { &*(ifa.ifa_addr.cast::<libc::sockaddr_in>()) };
-        let ip = Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes());
-        if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() {
-            continue;
-        }
-        let broadcast = if !ifa.ifa_netmask.is_null() {
-            let mask_sin = unsafe { &*(ifa.ifa_netmask.cast::<libc::sockaddr_in>()) };
-            let mask = u32::from(Ipv4Addr::from(mask_sin.sin_addr.s_addr.to_ne_bytes()));
-            if mask != 0 && mask != u32::MAX {
-                Some(Ipv4Addr::from(u32::from(ip) | !mask))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if !out.iter().any(|x: &LocalIpv4Interface| x.ip == ip) {
-            out.push(LocalIpv4Interface { ip, broadcast });
-        }
-    }
-    unsafe { libc::freeifaddrs(ifap) };
-    out
-}
-
-/// Enumerate active non-loopback, non-link-local IPv4 interfaces on Windows.
+mod interfaces;
+mod receiver;
+use crate::qr_pair::hotspot::hint::Inbox;
+pub use interfaces::enumerate_local_ipv4_interfaces;
 #[cfg(windows)]
-pub fn enumerate_local_ipv4_interfaces() -> Vec<LocalIpv4Interface> {
-    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
-    use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
-        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
-    };
-    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
-
-    let mut out = Vec::new();
-    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-    let mut buf_len: u32 = 16 * 1024;
-    let mut aligned_buf = vec![0u64; (buf_len as usize).div_ceil(8)];
-
-    let mut rc = unsafe {
-        GetAdaptersAddresses(
-            u32::from(AF_INET),
-            flags,
-            std::ptr::null(),
-            aligned_buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
-            &mut buf_len,
-        )
-    };
-    if rc == ERROR_BUFFER_OVERFLOW {
-        aligned_buf.resize((buf_len as usize).div_ceil(8), 0);
-        rc = unsafe {
-            GetAdaptersAddresses(
-                u32::from(AF_INET),
-                flags,
-                std::ptr::null(),
-                aligned_buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
-                &mut buf_len,
-            )
-        };
-    }
-    if rc != ERROR_SUCCESS {
-        return out;
-    }
-
-    let mut cur = aligned_buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
-    while !cur.is_null() {
-        let adapter = unsafe { &*cur };
-        cur = adapter.Next;
-        if adapter.OperStatus != IfOperStatusUp {
-            continue;
-        }
-        let mut ua = adapter.FirstUnicastAddress;
-        while !ua.is_null() {
-            let item = unsafe { &*ua };
-            ua = item.Next;
-            if item.Address.lpSockaddr.is_null()
-                || (item.Address.iSockaddrLength as usize) < std::mem::size_of::<SOCKADDR_IN>()
-            {
-                continue;
-            }
-            let sin = unsafe { &*(item.Address.lpSockaddr.cast::<SOCKADDR_IN>()) };
-            if sin.sin_family != AF_INET {
-                continue;
-            }
-            let ip = Ipv4Addr::from(unsafe { sin.sin_addr.S_un.S_addr }.to_ne_bytes());
-            if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() {
-                continue;
-            }
-            let prefix = item.OnLinkPrefixLength;
-            let broadcast = if (1..=30).contains(&prefix) {
-                let mask = !0u32 << (32 - prefix);
-                Some(Ipv4Addr::from(u32::from(ip) | !mask))
-            } else {
-                None
-            };
-            if !out.iter().any(|x: &LocalIpv4Interface| x.ip == ip) {
-                out.push(LocalIpv4Interface { ip, broadcast });
-            }
-        }
-    }
-    out
-}
-
-#[cfg(not(any(unix, windows)))]
-pub fn enumerate_local_ipv4_interfaces() -> Vec<LocalIpv4Interface> {
-    Vec::new()
-}
+pub(crate) use interfaces::wifi_leases;
+pub(crate) use interfaces::{local_routes, LanRoute};
 
 /// Live background LAN discovery service (multi-NIC UDP multicast + directed subnet broadcast).
 pub struct LanDiscoveryService {
+    pub(crate) hotspot: Inbox,
     ephemeral_id: String,
     visibility: Arc<RwLock<VisibilityMode>>,
     nickname: Arc<RwLock<String>>,
@@ -379,13 +285,24 @@ impl LanDiscoveryService {
         let nick_clone = nickname.clone();
         let port_clone = https_port.clone();
         let devs_clone = devices.clone();
+        let hotspot = Inbox::default();
+        let hints = hotspot.clone();
 
         let join_handle = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(2));
             let mut initial_burst = tokio::time::interval(Duration::from_millis(120));
             let mut burst_left: u8 = 3;
             let mut joined_ifaces: HashSet<Ipv4Addr> = initial_joined;
-            let mut tick_count: u64 = 0;
+            let mut receiver = receiver::Receiver {
+                routes: local_routes(),
+                id: ephem_clone.clone(),
+                store: store.clone(),
+                nickname: nick_clone.clone(),
+                https_port: port_clone.clone(),
+                visibility: vis_clone.clone(),
+                devices: devs_clone.clone(),
+                replies: Default::default(),
+            };
             let mut recv_buf = vec![0u8; 8192];
             loop {
                 tokio::select! {
@@ -401,16 +318,23 @@ impl LanDiscoveryService {
                             &port_clone,
                             &ephem_clone,
                             &store,
+                            &receiver.routes,
                         ).await;
                     }
                     _ = interval.tick() => {
-                        tick_count = tick_count.wrapping_add(1);
-                        // Re-join multicast on any newly up Wi-Fi / LAN interface every ~10 seconds.
-                        if tick_count % 5 == 0 {
-                            for iface in enumerate_local_ipv4_interfaces() {
-                                if joined_ifaces.insert(iface.ip) {
-                                    let _ = udp.join_multicast_v4(multicast_addr, iface.ip);
-                                }
+                        hints.expire();
+                        receiver.routes=local_routes();
+                        // DHCP can replace or remove a Wi-Fi address at any
+                        // tick. Never remember a failed multicast join.
+                        joined_ifaces.retain(|ip| {
+                            if receiver.routes.iter().any(|r|r.ip==*ip){return true;}
+                            let _=udp.leave_multicast_v4(multicast_addr,*ip);
+                            false
+                        });
+                        for iface in &receiver.routes {
+                            if !joined_ifaces.contains(&iface.ip) &&
+                                udp.join_multicast_v4(multicast_addr,iface.ip).is_ok() {
+                                joined_ifaces.insert(iface.ip);
                             }
                         }
 
@@ -423,6 +347,7 @@ impl LanDiscoveryService {
                             &port_clone,
                             &ephem_clone,
                             &store,
+                            &receiver.routes,
                         ).await;
 
                         let now = now_unix_secs();
@@ -431,22 +356,14 @@ impl LanDiscoveryService {
                     }
                     recv_res = udp.recv_from(&mut recv_buf) => {
                         if let Ok((n, remote)) = recv_res {
-                            if let Ok(beacon) = serde_json::from_slice::<DiscoveryBeacon>(&recv_buf[..n]) {
-                                let peers = store.list_paired_peers().unwrap_or_default();
-                                let now = now_unix_secs();
-                                if let Some(dev) = evaluate_beacon(&beacon, remote.ip(), &ephem_clone, &peers, now) {
-                                    let mut map = devs_clone.lock().unwrap();
-                                    // Avoid overwriting a real LAN IP with a loopback echo of the same peer.
-                                    let replace = !matches!(
-                                        map.get(&dev.id),
-                                        Some(existing)
-                                            if remote.ip().is_loopback()
-                                                && existing.host != "127.0.0.1"
-                                    );
-                                    if replace {
-                                        map.insert(dev.id.clone(), dev);
-                                    }
-                                }
+                            // Point-to-point reply to a user-confirmed invitation.
+                            // Independent of the public directory and its visibility.
+                            if hints.accept(&recv_buf[..n],remote.ip()) { continue; }
+                            if let Some(reply)=receiver.ingest(&recv_buf[..n],remote.ip()) {
+                                // Ignore the ephemeral source port and never interpret
+                                // an advertised transfer port as a UDP destination.
+                                let to=SocketAddr::new(remote.ip(),discovery_port);
+                                let _=udp.try_send_to(&reply,to);
                             }
                         }
                     }
@@ -455,6 +372,7 @@ impl LanDiscoveryService {
         });
 
         Ok(Self {
+            hotspot,
             ephemeral_id,
             visibility,
             nickname,
@@ -477,6 +395,7 @@ impl LanDiscoveryService {
         let mut id_bytes = [0u8; 8];
         rand::thread_rng().fill_bytes(&mut id_bytes);
         Self {
+            hotspot: Inbox::default(),
             ephemeral_id: hex::encode(id_bytes),
             visibility: Arc::new(RwLock::new(initial_visibility)),
             nickname: Arc::new(RwLock::new(initial_nickname)),
@@ -502,6 +421,7 @@ impl LanDiscoveryService {
 
     pub fn set_visibility(&self, mode: VisibilityMode) {
         *self.visibility.write().unwrap() = mode;
+        self.devices.lock().unwrap().retain(|_, v| visible(mode, v));
     }
 
     pub fn visibility(&self) -> VisibilityMode {
@@ -519,8 +439,9 @@ impl LanDiscoveryService {
     /// Return nearby devices sorted with trusted peers first, then alphabetically.
     pub fn list_devices(&self) -> Vec<DiscoveredDevice> {
         let now = now_unix_secs();
+        let mode = self.visibility();
         let mut map = self.devices.lock().unwrap();
-        map.retain(|_, d| now - d.last_seen_unix <= DEVICE_STALE_SECS);
+        map.retain(|_, d| visible(mode, d) && now - d.last_seen_unix <= DEVICE_STALE_SECS);
         let mut list: Vec<DiscoveredDevice> = map.values().cloned().collect();
         list.sort_by(|a, b| {
             b.trusted
@@ -550,6 +471,7 @@ async fn emit_beacon_tick(
     https_port: &RwLock<u16>,
     ephemeral_id: &str,
     store: &StateStore,
+    routes: &[LanRoute],
 ) {
     let mode = *visibility.read().unwrap();
     let nick = nickname.read().unwrap().clone();
@@ -572,8 +494,7 @@ async fn emit_beacon_tick(
     let _ = udp.send_to(&payload, target_bcast).await;
 
     // Multi-NIC send: explicitly emit multicast + directed subnet broadcast on EVERY active IPv4 NIC.
-    let ifaces = enumerate_local_ipv4_interfaces();
-    for iface in ifaces.into_iter().take(16) {
+    for iface in routes.iter().copied().map(LanRoute::interface).take(16) {
         let Ok(sock) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) else {
             continue;
         };
@@ -637,4 +558,8 @@ fn bind_reusable_udp(
     let _ = sock.set_multicast_loop_v4(true);
     sock.set_nonblocking(true)?;
     Ok((sock.into(), joined))
+}
+
+fn visible(mode: VisibilityMode, d: &DiscoveredDevice) -> bool {
+    mode == VisibilityMode::Everyone || (mode == VisibilityMode::TrustedOnly && d.trusted)
 }

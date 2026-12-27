@@ -4,10 +4,11 @@
 /**
  * Strictly typed ArkTS wrapper for `libztransfer_napi.so` (shared Rust core).
  * Background mTLS server, LAN discovery, and transfer I/O run on a native Tokio
- * multi-thread runtime; `initNode` / `getState` execute brief synchronous FFI calls.
+ * multi-thread runtime. `initNode` / `getState` are dispatched via the task pool by the foreground UI.
  */
 import ztransferNative from 'libztransfer_napi.so';
-import { fileIo as fs, fileUri } from '@kit.CoreFileKit';
+import { taskpool } from '@kit.ArkTS';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 
 export type VisibilityMode = 'everyone' | 'trusted_only' | 'invisible';
 export type DirectApRole = 'initiator_hosts' | 'receiver_hosts';
@@ -122,10 +123,63 @@ export interface ActiveOutboundPin {
   status: string;
 }
 
+export interface ConnectedPeer {
+  peer_fingerprint: string;
+  nickname: string;
+  host: string;
+  port: number;
+  transport: string;
+  trusted: boolean;
+  reverse: boolean;
+  return_channels?: number;
+}
+
+export interface QrOffer {
+  session_id: string;
+  qr_uri: string;
+  addrs: string[];
+  expires_at_unix: number;
+  trust_long_term: boolean;
+}
+
+interface HotspotAddressArgs {
+  key: string;
+  owner: string;
+  port: number;
+}
+
+interface QrSettings {
+  ttl_secs: number;
+  trust_long_term: boolean;
+}
+
+interface DiscardPayload {
+  transfer_id: string;
+  is_folder: boolean;
+}
+
+export interface CheckProgress {
+  read: number;
+  total: number;
+}
+
 export interface LiveTransferView {
+  peer_name?: string;
+  updated_at: number;
+  can_resume: boolean;
+  reconnect_to?: string;
+  can_discard: boolean;
+  is_folder: boolean;
+  resumed_bytes: number;
+  payload_bytes: number;
   transfer_id: string;
   direction: string;
   title: string;
+  files_done: number;
+  total_files: number;
+  group_written: number;
+  group_files: number;
+  check?: CheckProgress;
   committed_bytes: number;
   total_bytes: number;
   bytes_per_sec: number;
@@ -135,7 +189,29 @@ export interface LiveTransferView {
   last_error?: string;
 }
 
+export interface QrConnectResult {
+  host: string;
+  port: number;
+  peer_fingerprint: string;
+  peer_nickname: string;
+  trusted: boolean;
+  batch_id?: string;
+}
+
+export interface QrConnectStatus {
+  attempt_id: string;
+  state: string;
+  host?: string;
+  port?: number;
+  peer_fingerprint?: string;
+  peer_nickname?: string;
+  trusted: boolean;
+  batch_id?: string;
+  message: string;
+}
+
 export interface EngineStateSnapshot {
+  native_build?: string;
   nickname: string;
   visibility: VisibilityMode;
   listen_port: number;
@@ -143,11 +219,15 @@ export interface EngineStateSnapshot {
   free_space_bytes: number;
   discovery_warning?: string;
   nearby_devices: DiscoveredDevice[];
+  connected_peers: ConnectedPeer[];
+  active_qr_session?: string;
+  qr_network_changed?: boolean;
   ble_peers: BleDiscoveredPeer[];
   trusted_peers: TrustedPeerView[];
   pending_pairings: PendingPairingView[];
   pending_incoming_transfers: PendingIncomingTransferView[];
   active_outbound_pin?: ActiveOutboundPin;
+  qr_connect_status?: QrConnectStatus;
   transfers: LiveTransferView[];
 }
 
@@ -158,6 +238,7 @@ interface NativeEnvelope<T> {
 }
 
 interface InitPayload {
+  compact?: boolean;
   data_dir: string;
   receive_dir: string;
   nickname: string;
@@ -187,6 +268,16 @@ interface SendPathsPayload {
   trusted_fp?: string;
   paths: string[];
   trust_long_term: boolean;
+}
+
+interface ConnectViaQrPayload {
+  qr_uri: string;
+  paths: string[];
+  trust_long_term: boolean;
+}
+
+interface StartQrAttemptResult {
+  attempt_id: string;
 }
 
 interface BatchIdResult {
@@ -278,14 +369,106 @@ function callNative<T>(command: string, payloadJson: string): T {
   if (!raw || raw.length === 0) {
     throw new Error(`原生核心返回空响应: ${command}`);
   }
+  return decode<T>(raw);
+}
+
+function decode<T>(raw: string): T {
   const parsed = JSON.parse(raw) as NativeEnvelope<T>;
   if (!parsed.ok) {
-    throw new Error(parsed.error ?? `Native command failed: ${command}`);
+    throw new Error(parsed.error ?? '本机传输服务暂不可用');
   }
   return parsed.data as T;
 }
 
+// Only strings cross the worker boundary. No UI objects or credentials
+// are passed to logging or persisted in ArkUI storage.
+@Concurrent
+function nativeWork(command: string, args: string): string {
+  return ztransferNative.invoke(command, args);
+}
+
+async function asyncInvoke<T>(command: string, args: string): Promise<T> {
+  let raw: string;
+  try {
+    raw = await taskpool.execute(nativeWork, command, args) as string;
+  } catch (err) {
+    throw new Error('后台服务未响应，请稍后重试');
+  }
+  return decode<T>(raw);
+}
+
 export class NativeZTransferBridge {
+  // DevEco can update ArkTS without rebuilding both native ABIs. Probe only
+  // this additive query; no general retry is safe for mutating commands.
+  private compactSupported: boolean = true;
+
+  initAsync(dataDir: string, receiveDir: string, nickname: string): Promise<EngineStateSnapshot> {
+    const payload: InitPayload = { data_dir: dataDir, receive_dir: receiveDir, nickname: nickname, compact: true };
+    return asyncInvoke<EngineStateSnapshot>('init_node', JSON.stringify(payload));
+  }
+
+  async snapshot(compact: boolean = false): Promise<EngineStateSnapshot> {
+    if (compact && this.compactSupported) {
+      try {
+        return await asyncInvoke<EngineStateSnapshot>('get_home_state', '{}');
+      } catch (err) {
+        const cause = err instanceof Error ? err.message : '本机传输服务暂不可用';
+        if (cause !== 'unknown native command: get_home_state') {
+          throw new Error(cause);
+        }
+        this.compactSupported = false;
+        hilog.info(0x5A54, 'ZTransferState', 'Full snapshots enabled for earlier native library');
+      }
+    }
+    return asyncInvoke<EngineStateSnapshot>('get_state', '{}');
+  }
+
+  retainedSources(): Promise<string[]> {
+    return asyncInvoke<string[]>('retained_send_sources', '{}');
+  }
+
+  pairAndSend(qrUri: string, paths: string[], trustLongTerm: boolean): Promise<QrConnectResult> {
+    const payload: ConnectViaQrPayload = { qr_uri: qrUri, paths: paths, trust_long_term: trustLongTerm };
+    return asyncInvoke<QrConnectResult>('connect_via_qr', JSON.stringify(payload));
+  }
+
+  pause(transferId: string): void {
+    callNative<Object>('pause_transfer', transferId);
+  }
+
+  resume(transferId: string): void {
+    callNative<Object>('resume_transfer', transferId);
+  }
+
+  async discardReceived(task: LiveTransferView): Promise<void> {
+    const args: DiscardPayload = { transfer_id: task.transfer_id, is_folder: task.is_folder };
+    await asyncInvoke<Object>('discard_transfer', JSON.stringify(args));
+  }
+
+  clearHistory(): void {
+    callNative<Object>('clear_history', '{}');
+  }
+
+  disconnect(fingerprint: string): void {
+    callNative<Object>('disconnect_peer', fingerprint);
+  }
+
+  // A short-lived in-memory address hint only. No radio, disk I/O, or files.
+  hotspotAddress(key: string, owner: string, port: number): string {
+    const query: HotspotAddressArgs = { key: key, owner: owner, port: port };
+    return callNative<string>('hotspot_address', JSON.stringify(query));
+  }
+
+  generateQr(remember: boolean): Promise<QrOffer> {
+    const settings: QrSettings = { ttl_secs: 120, trust_long_term: remember };
+    return asyncInvoke<QrOffer>('generate_qr_pairing', JSON.stringify(settings));
+  }
+
+  revokeQr(): void {
+    callNative<Object>('revoke_qr_pairing', '{}');
+  }
+
+
   initNode(dataDir: string, receiveDir: string, nickname: string): EngineStateSnapshot {
     const payload: InitPayload = {
       data_dir: dataDir,
@@ -393,6 +576,25 @@ export class NativeZTransferBridge {
 
   cancelTransfer(transferId: string): void {
     callNative<Object>('cancel_transfer', transferId);
+  }
+
+  connectViaQr(qrUri: string, paths: string[], trustLongTerm: boolean): QrConnectResult {
+    const payload: ConnectViaQrPayload = {
+      qr_uri: qrUri,
+      paths: paths,
+      trust_long_term: trustLongTerm
+    };
+    return callNative<QrConnectResult>('connect_via_qr', JSON.stringify(payload));
+  }
+
+  startConnectViaQr(qrUri: string, paths: string[], trustLongTerm: boolean): string {
+    const payload: ConnectViaQrPayload = {
+      qr_uri: qrUri,
+      paths: paths,
+      trust_long_term: trustLongTerm
+    };
+    const res = callNative<StartQrAttemptResult>('start_connect_via_qr', JSON.stringify(payload));
+    return res.attempt_id;
   }
 
   bleLocalInfo(canHostAp: boolean, canJoinAp: boolean): BleDeviceInfo | undefined {
@@ -508,100 +710,4 @@ export class NativeZTransferBridge {
     const res = callNative<NeedsRoleSwapResult>('ble_needs_role_swap', sessionId);
     return res.needs_role_swap;
   }
-}
-
-/**
- * Convert HarmonyOS picker / Share URIs into filesystem paths readable by native Rust core.
- * If direct sandbox path access is denied (e.g., scoped Gallery URI), streams into app
- * cache directory in bounded 1 MiB chunks so large files never load into RAM.
- */
-export async function resolveUrisToSendablePaths(
-  cacheDir: string,
-  uris: string[]
-): Promise<string[]> {
-  const out: string[] = [];
-  const stageDir = `${cacheDir}/outbound_stage`;
-  try {
-    if (!fs.accessSync(stageDir)) {
-      fs.mkdirSync(stageDir);
-    }
-  } catch {
-    try {
-      fs.mkdirSync(stageDir);
-    } catch {
-      // Directory already exists.
-    }
-  }
-
-  const batchStamp = `${Date.now()}_${Math.floor(Math.random() * 100000)}`;
-  for (let i = 0; i < uris.length; i++) {
-    const uri = uris[i];
-    if (!uri.startsWith('file://')) {
-      out.push(uri);
-      continue;
-    }
-    const directPath = new fileUri.FileUri(uri).path;
-    let directlyReadable = false;
-    try {
-      directlyReadable = fs.accessSync(directPath);
-    } catch {
-      directlyReadable = false;
-    }
-    if (directlyReadable) {
-      out.push(directPath);
-      continue;
-    }
-
-    const decoded = decodeURIComponent(uri);
-    const slash = decoded.lastIndexOf('/');
-    const baseName = slash >= 0 ? decoded.slice(slash + 1) : `shared_${batchStamp}_${i}`;
-    // Isolate each staged file in a unique subdirectory so two picked URIs with the same
-    // basename (e.g. `IMG_001.jpg` from different folders) never overwrite each other.
-    const itemDir = `${stageDir}/${batchStamp}_${i}`;
-    try {
-      fs.mkdirSync(itemDir);
-    } catch {
-      // Directory already exists.
-    }
-    const destPath = `${itemDir}/${baseName}`;
-
-    const src = await fs.open(uri, fs.OpenMode.READ_ONLY);
-    const dst = await fs.open(
-      destPath,
-      fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC
-    );
-    try {
-      const buf = new ArrayBuffer(1024 * 1024);
-      let offset = 0;
-      while (true) {
-        const n = await fs.read(src.fd, buf, { offset: offset, length: buf.byteLength });
-        if (n <= 0) {
-          break;
-        }
-        let written = 0;
-        while (written < n) {
-          const slice = written === 0 ? buf : buf.slice(written, n);
-          const w = await fs.write(dst.fd, slice, { offset: offset + written, length: n - written });
-          if (w <= 0) {
-            throw new Error(`缓存待发文件失败：短写中断 (${written}/${n})`);
-          }
-          written += w;
-        }
-        offset += n;
-      }
-      await fs.fsync(dst.fd);
-    } catch (err) {
-      try {
-        await fs.unlink(destPath);
-      } catch {
-        // Ignore cleanup failure
-      }
-      throw new Error(err instanceof Error ? err.message : String(err));
-    } finally {
-      await fs.close(src);
-      await fs.close(dst);
-    }
-    out.push(destPath);
-  }
-  return out;
 }

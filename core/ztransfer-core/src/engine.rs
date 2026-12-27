@@ -5,7 +5,8 @@
 //! HarmonyOS (Rust N-API `.so`). Zero duplicated protocol or UI-state logic.
 
 use crate::client::{
-    complete_pin_pairing, initiate_pin_pairing, PullOptions, TransferProgress, ZTransferClient,
+    complete_pin_pairing, initiate_pin_pairing, pair_via_qr, PullOptions, TransferProgress,
+    ZTransferClient,
 };
 use crate::compression::scan_transfer_inputs;
 use crate::crypto::{now_unix_secs, DeviceIdentity};
@@ -15,14 +16,19 @@ use crate::direct_link::{
     DirectApCredentials, DirectApRole, DirectLinkAction, DirectLinkCoordinator, DirectLinkPacket,
 };
 use crate::discovery::{
-    DiscoveredDevice, LanDiscoveryService, VisibilityMode, DEFAULT_DISCOVERY_MCAST_ADDR,
+    local_routes, DiscoveredDevice, LanDiscoveryService, VisibilityMode,
+    DEFAULT_DISCOVERY_MCAST_ADDR,
 };
 use crate::error::{CoreError, Result};
 use crate::fault::FaultInjector;
 use crate::pake::{
     format_pin, generate_6_digit_pin, PendingPairingView, TransferPreview, PAIRING_PIN_TTL_SECS,
 };
-use crate::protocol::{ConflictPolicy, FileManifest, TransferStatus, DEFAULT_CHUNK_SIZE};
+use crate::protocol::{ConflictPolicy, TransferStatus, DEFAULT_CHUNK_SIZE};
+use crate::qr_pair::{
+    parse_qr_uri, qr_endpoints, QrConnectResult, QrConnectStatus, QrPairingOffer,
+    DEFAULT_QR_TTL_SECS,
+};
 use crate::server::{start_server, AcceptPolicy, RunningServer, ServerConfig};
 use crate::storage::{available_disk_space, build_file_manifest, compute_file_sha256};
 use crate::store::{PullOfferRecord, StateStore};
@@ -35,11 +41,12 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use uuid::Uuid;
 
-#[derive(Debug, Clone)]
-enum IncomingDecision {
-    Accept(Option<PathBuf>),
-    Reject,
-}
+mod receive;
+mod send;
+mod snapshot;
+use crate::consent::ConsentQueue;
+pub use crate::consent::PendingIncomingTransferView;
+use send::SendQueue;
 
 #[derive(Debug, Clone)]
 struct PendingPullOffer {
@@ -60,16 +67,9 @@ pub struct TrustedPeerView {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PendingIncomingTransferView {
-    pub request_id: String,
-    pub peer_fingerprint: String,
-    pub peer_nickname: String,
-    pub relative_path: String,
-    pub size_bytes: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveOutboundPin {
+    #[serde(default)]
+    pub transfer_id: Option<String>,
     pub session_id: String,
     pub pin_display: String,
     pub target_nickname: String,
@@ -78,7 +78,48 @@ pub struct ActiveOutboundPin {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckProgress {
+    pub read: u64,
+    pub total: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LiveTransferView {
+    #[serde(default)]
+    pub peer_name: Option<String>,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub can_resume: bool,
+    /// On a resumable send only, the original identity if a new pairing
+    /// is necessary. The durable descriptor is the sole routing authority.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub reconnect_to: Option<String>,
+    /// Only a locally interrupted receive can offer removal of its parts.
+    #[serde(default)]
+    pub can_discard: bool,
+    #[serde(default)]
+    pub is_folder: bool,
+    /// Persisted receipts, independent of the current publication group.
+    #[serde(default)]
+    pub files_done: u64,
+    #[serde(default)]
+    pub total_files: u64,
+    /// In-flight work only. Never use this to acknowledge or resume a job.
+    #[serde(default)]
+    pub group_written: usize,
+    #[serde(default)]
+    pub group_files: usize,
+    /// Scope-local verification progress. Not stored as durable file data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<CheckProgress>,
+    /// Verified payload reused from the receiver on the latest attempt.
+    #[serde(default)]
+    pub resumed_bytes: u64,
+    /// Encoded bytes submitted to PUT requests, including repeated attempts.
+    /// This excludes framing, HTTP headers and TLS overhead.
+    #[serde(default)]
+    pub payload_bytes: u64,
     pub transfer_id: String,
     pub direction: String,
     pub title: String,
@@ -102,11 +143,19 @@ pub struct EngineStateSnapshot {
     pub discovery_warning: Option<String>,
     pub nearby_devices: Vec<DiscoveredDevice>,
     #[serde(default)]
+    pub connected_peers: Vec<crate::server::ConnectedPeer>,
+    #[serde(default)]
     pub ble_peers: Vec<BleDiscoveredPeer>,
     pub trusted_peers: Vec<TrustedPeerView>,
     pub pending_pairings: Vec<PendingPairingView>,
     pub pending_incoming_transfers: Vec<PendingIncomingTransferView>,
     pub active_outbound_pin: Option<ActiveOutboundPin>,
+    #[serde(default)]
+    pub qr_connect_status: Option<QrConnectStatus>,
+    #[serde(default)]
+    pub active_qr_session: Option<String>,
+    #[serde(default)]
+    pub qr_network_changed: bool,
     pub transfers: Vec<LiveTransferView>,
 }
 
@@ -119,18 +168,23 @@ pub struct ZTransferEngine {
     server: RunningServer,
     discovery: LanDiscoveryService,
     pub direct_link: DirectLinkCoordinator,
-    approved_manifests: Arc<Mutex<HashMap<String, IncomingDecision>>>,
+    consent: ConsentQueue,
+    sends: SendQueue,
+    receive_rates: Mutex<receive::ReceiveRates>,
     pending_incoming: Arc<Mutex<Vec<PendingIncomingTransferView>>>,
     pending_pull_offers: Arc<Mutex<HashMap<String, PendingPullOffer>>>,
     seen_pull_offers: Arc<Mutex<HashSet<String>>>,
     direct_pull_stop: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     active_outbound_pin: Arc<Mutex<Option<ActiveOutboundPin>>>,
+    qr_connect_status: Arc<Mutex<Option<QrConnectStatus>>>,
     outbound_transfers: Arc<Mutex<HashMap<String, LiveTransferView>>>,
     cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
 impl ZTransferEngine {
-    /// Boot a complete local ZTransfer node (identity + SQLite WAL + mTLS 1.3 server + LAN discovery).
+    /// Boot a node. A zero discovery port requests local-only mode:
+    /// no multicast, no broadcast and no listener on a physical adapter.
+    /// Interactive apps pass DEFAULT_DISCOVERY_PORT for real LAN transfers.
     pub async fn start(
         data_dir: PathBuf,
         receive_dir: PathBuf,
@@ -142,6 +196,8 @@ impl ZTransferEngine {
         })?;
         let store = StateStore::open(&data_dir.join("state.db"))
             .map_err(|e| CoreError::Transport(format!("[step=sqlite] {e}")))?;
+
+        store.begin_interactive_session()?;
 
         // Restore user-persisted default receive directory (if explicitly configured earlier).
         let effective_receive_dir = match store.get_setting("receive_dir").ok().flatten() {
@@ -166,6 +222,7 @@ impl ZTransferEngine {
             Some(saved) if !saved.trim().is_empty() => saved,
             _ => initial_nickname,
         };
+        let effective_nickname = crate::discovery::device_name(&effective_nickname);
         let initial_visibility = match store.get_setting("visibility").ok().flatten().as_deref() {
             Some("trusted_only") => VisibilityMode::TrustedOnly,
             Some("invisible") => VisibilityMode::Invisible,
@@ -180,45 +237,22 @@ impl ZTransferEngine {
         let receive_dir_arc = Arc::new(RwLock::new(effective_receive_dir.clone()));
         let nickname_arc = Arc::new(RwLock::new(effective_nickname.clone()));
 
-        let approved_manifests = Arc::new(Mutex::new(HashMap::<String, IncomingDecision>::new()));
+        let consent = ConsentQueue::new(store.clone());
         let pending_incoming = Arc::new(Mutex::new(Vec::<PendingIncomingTransferView>::new()));
         let pending_pull_offers = Arc::new(Mutex::new(HashMap::<String, PendingPullOffer>::new()));
         let seen_pull_offers = Arc::new(Mutex::new(HashSet::<String>::new()));
 
-        let app_clone = approved_manifests.clone();
-        let pend_clone = pending_incoming.clone();
-        let store_for_cb = store.clone();
-        let policy = AcceptPolicy::CallbackWithDir(Arc::new(
-            move |manifest: &FileManifest, peer_fp: &str| {
-                let key = format!("{peer_fp}:{}", manifest.file_version_hash);
-                if let Some(decision) = app_clone.lock().unwrap().get(&key).cloned() {
-                    return match decision {
-                        IncomingDecision::Accept(dir) => Ok(dir),
-                        IncomingDecision::Reject => Err("接收方已拒绝此次传输".into()),
-                    };
-                }
-                let peer_nick = store_for_cb
-                    .get_paired_peer(peer_fp)
-                    .ok()
-                    .flatten()
-                    .map(|p| p.display_name)
-                    .unwrap_or_else(|| "附近设备".to_string());
-                let mut q = pend_clone.lock().unwrap();
-                if !q.iter().any(|r| r.request_id == key) {
-                    q.push(PendingIncomingTransferView {
-                        request_id: key,
-                        peer_fingerprint: peer_fp.to_string(),
-                        peer_nickname: peer_nick,
-                        relative_path: manifest.relative_path.clone(),
-                        size_bytes: manifest.size_bytes,
-                    });
-                }
-                Err("等待接收方在界面确认接收".into())
-            },
-        ));
+        let policy = AcceptPolicy::Interactive(consent.clone());
 
         let server = start_server(ServerConfig {
-            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            bind_addr: SocketAddr::new(
+                IpAddr::V4(if discovery_port == 0 {
+                    Ipv4Addr::LOCALHOST
+                } else {
+                    Ipv4Addr::UNSPECIFIED
+                }),
+                0,
+            ),
             receive_dir: effective_receive_dir,
             identity: identity.clone(),
             store: store.clone(),
@@ -229,29 +263,49 @@ impl ZTransferEngine {
         .map_err(|e| CoreError::Transport(format!("[step=mtls_server] {e}")))?;
 
         let listen_port = server.local_addr.port();
-        let discovery = match LanDiscoveryService::start(
-            discovery_port,
-            DEFAULT_DISCOVERY_MCAST_ADDR,
-            initial_visibility,
-            effective_nickname.clone(),
-            listen_port,
-            store.clone(),
-        )
-        .await
-        {
-            Ok(svc) => svc,
-            Err(err) => {
-                tracing::warn!("LAN discovery UDP bind failed (degraded mode): {err}");
-                LanDiscoveryService::inactive(
-                    initial_visibility,
-                    effective_nickname,
-                    listen_port,
-                    format!("UDP {discovery_port} 发现服务未启动: {err}"),
-                )
+        let discovery = if discovery_port == 0 {
+            LanDiscoveryService::inactive(
+                initial_visibility,
+                effective_nickname,
+                listen_port,
+                "本机模式，未打开局域网发现".into(),
+            )
+        } else {
+            match LanDiscoveryService::start(
+                discovery_port,
+                DEFAULT_DISCOVERY_MCAST_ADDR,
+                initial_visibility,
+                effective_nickname.clone(),
+                listen_port,
+                store.clone(),
+            )
+            .await
+            {
+                Ok(svc) => svc,
+                Err(err) => {
+                    tracing::warn!("LAN discovery UDP bind failed (degraded mode): {err}");
+                    LanDiscoveryService::inactive(
+                        initial_visibility,
+                        effective_nickname,
+                        listen_port,
+                        format!("UDP {discovery_port} 发现服务未启动: {err}"),
+                    )
+                }
             }
         };
 
         let direct_link = DirectLinkCoordinator::new(store.clone());
+        let active_outbound_pin = Arc::new(Mutex::new(None));
+        let outbound_transfers = Arc::new(Mutex::new(HashMap::new()));
+        let sends = SendQueue::new(
+            identity.clone(),
+            nickname_arc.clone(),
+            store.clone(),
+            &server,
+            &discovery,
+            active_outbound_pin.clone(),
+            outbound_transfers.clone(),
+        )?;
 
         Ok(Self {
             identity,
@@ -262,13 +316,16 @@ impl ZTransferEngine {
             server,
             discovery,
             direct_link,
-            approved_manifests,
+            consent,
+            sends,
+            receive_rates: Default::default(),
             pending_incoming,
             pending_pull_offers,
             seen_pull_offers,
             direct_pull_stop: Arc::new(Mutex::new(None)),
-            active_outbound_pin: Arc::new(Mutex::new(None)),
-            outbound_transfers: Arc::new(Mutex::new(HashMap::new())),
+            active_outbound_pin,
+            qr_connect_status: Arc::new(Mutex::new(None)),
+            outbound_transfers,
             cancel_flags: Arc::new(Mutex::new(HashMap::new())),
         })
     }
@@ -278,6 +335,12 @@ impl ZTransferEngine {
     }
 
     pub fn set_visibility(&self, mode: VisibilityMode) {
+        if self.discovery.visibility() != mode {
+            self.revoke_qr_pairing();
+        }
+        self.server
+            .pairing
+            .accept_new_pins(mode == VisibilityMode::Everyone);
         self.discovery.set_visibility(mode);
         let raw = match mode {
             VisibilityMode::Everyone => "everyone",
@@ -288,8 +351,9 @@ impl ZTransferEngine {
     }
 
     pub fn set_nickname(&self, name: String) {
-        let trimmed = name.trim().to_string();
-        if !trimmed.is_empty() {
+        let trimmed = crate::discovery::device_name(&name);
+        if !name.trim().is_empty() {
+            self.revoke_qr_pairing();
             *self.nickname.write().unwrap() = trimmed.clone();
             self.discovery.set_nickname(trimmed.clone());
             self.server.set_nickname(trimmed.clone());
@@ -301,9 +365,10 @@ impl ZTransferEngine {
         std::fs::create_dir_all(&dir)?;
         let free = available_disk_space(&dir)?;
         let dir_str = dir.to_string_lossy().to_string();
+        self.store.set_setting("receive_dir", &dir_str)?;
         *self.receive_dir.write().unwrap() = dir.clone();
         self.server.set_receive_dir(dir);
-        let _ = self.store.set_setting("receive_dir", &dir_str);
+
         Ok(free)
     }
 
@@ -327,14 +392,14 @@ impl ZTransferEngine {
     }
 
     pub fn cancel_outbound_pairing(&self) {
-        let sid = self
-            .active_outbound_pin
-            .lock()
-            .unwrap()
-            .take()
-            .map(|p| p.session_id);
-        if let Some(session_id) = sid {
-            self.direct_link.cancel_outbound_ble_pairing(&session_id);
+        let pending = self.active_outbound_pin.lock().unwrap().take();
+        if let Some(pin) = pending {
+            if let Some(id) = pin.transfer_id {
+                self.cancel_transfer(&id);
+            } else {
+                self.direct_link
+                    .cancel_outbound_ble_pairing(&pin.session_id);
+            }
         }
     }
 
@@ -359,15 +424,7 @@ impl ZTransferEngine {
             return;
         }
 
-        let decision = if accept {
-            IncomingDecision::Accept(save_dir)
-        } else {
-            IncomingDecision::Reject
-        };
-        self.approved_manifests
-            .lock()
-            .unwrap()
-            .insert(request_id.to_string(), decision);
+        self.consent.decide(request_id, accept, save_dir);
     }
 
     /// Publish local files/folders as mTLS-authenticated Pull Offers for `receiver_fp`.
@@ -401,6 +458,8 @@ impl ZTransferEngine {
                 status: "preparing".into(),
                 final_path: None,
                 last_error: None,
+                updated_at: now_unix_secs(),
+                ..Default::default()
             },
         );
 
@@ -637,8 +696,218 @@ impl ZTransferEngine {
             .set_peer_auto_accept(fingerprint, auto_accept, default_save_dir)
     }
 
+    pub fn disconnect_peer(&self, fingerprint: &str) {
+        self.sends.detach(fingerprint);
+        self.server.links.disconnect(fingerprint);
+        let _ = self.store.end_temporary_session(fingerprint);
+    }
+
     pub fn revoke_peer(&self, fingerprint: &str) -> Result<bool> {
-        self.store.revoke_peer(fingerprint)
+        let removed = self.store.revoke_peer(fingerprint)?;
+        self.disconnect_peer(fingerprint);
+        Ok(removed)
+    }
+
+    /// A retired invitation alone is not evidence of successful pairing.
+    pub fn paired_with_invitation(&self, session_id: &str) -> Result<bool> {
+        self.store.has_pairing_session(session_id)
+    }
+
+    pub fn qr_is_pending(&self, session_id: &str) -> bool {
+        self.server.qr_pairing.is_pending(session_id)
+    }
+
+    pub fn revoke_qr_pairing(&self) {
+        self.server.qr_pairing.revoke();
+    }
+
+    /// Used to enforce loopback-only diagnostic adapters.
+    pub fn is_loopback_only(&self) -> bool {
+        self.server.local_addr.ip().is_loopback()
+    }
+
+    fn qr_addresses(&self) -> Vec<String> {
+        if self.is_loopback_only() {
+            return vec![Ipv4Addr::LOCALHOST.to_string()];
+        }
+        qr_endpoints(&local_routes())
+    }
+
+    /// During an explicit phone-host invitation only. Results are never trusted
+    /// as identity; the TLS connection still pins the original QR fingerprint.
+    pub fn hotspot_address(&self, key: &str, port: u16, owner: Ipv4Addr) -> Option<Ipv4Addr> {
+        self.discovery.hotspot.poll(key, port, owner)
+    }
+
+    /// The access point may not have an address until after the peer joins.
+    pub fn generate_hotspot_pairing(
+        &self,
+        network: &crate::qr_pair::hotspot::Network,
+        host: crate::qr_pair::hotspot::Host,
+        remember: bool,
+    ) -> Result<crate::qr_pair::hotspot::Invitation> {
+        self.server.qr_pairing.issue_hotspot(
+            network,
+            host,
+            &self.identity.fingerprint,
+            self.listen_port(),
+            remember,
+        )
+    }
+
+    /// Generate a short-lived single-use QR pairing offer for phone-to-PC scan authentication.
+    pub fn generate_qr_pairing(
+        &self,
+        ttl_secs: Option<i64>,
+        trust_long_term: bool,
+    ) -> QrPairingOffer {
+        let addrs = self.qr_addresses();
+        let nick = self.nickname.read().unwrap().clone();
+        self.server.qr_pairing.issue_offer(
+            &self.identity.fingerprint,
+            &nick,
+            self.listen_port(),
+            addrs,
+            ttl_secs.unwrap_or(DEFAULT_QR_TTL_SECS),
+            trust_long_term,
+        )
+    }
+
+    /// Authenticate with a scanned QR URI over pinned mTLS 1.3, and if `paths` is non-empty,
+    /// immediately start transferring them (one-click scan-to-send).
+    pub async fn connect_via_qr(
+        &self,
+        qr_uri: &str,
+        paths: Vec<PathBuf>,
+        trust_long_term: bool,
+    ) -> Result<QrConnectResult> {
+        let parsed = parse_qr_uri(qr_uri)?;
+        let nick = self.nickname.read().unwrap().clone();
+        let (host, port, resp) =
+            pair_via_qr(&parsed, &self.identity, &nick, &self.store, trust_long_term).await?;
+        let trusted = trust_long_term && resp.trusted_by_responder;
+        if let Ok(addr) = format!("{host}:{port}").parse() {
+            self.server.links.dial(addr, &resp.responder_fingerprint);
+        }
+        let batch_id = if !paths.is_empty() {
+            Some(self.start_send_paths(
+                host.clone(),
+                port,
+                resp.responder_nickname.clone(),
+                Some(resp.responder_fingerprint.clone()),
+                paths,
+                trusted,
+            )?)
+        } else {
+            None
+        };
+        Ok(QrConnectResult {
+            host,
+            port,
+            peer_fingerprint: resp.responder_fingerprint,
+            peer_nickname: resp.responder_nickname,
+            trusted,
+            batch_id,
+        })
+    }
+
+    /// Non-blocking QR authentication + optional one-click send (safe to call from UI threads).
+    /// Progress and errors are reported via `EngineStateSnapshot.qr_connect_status`.
+    pub fn start_connect_via_qr(
+        &self,
+        qr_uri: String,
+        paths: Vec<PathBuf>,
+        trust_long_term: bool,
+    ) -> Result<String> {
+        let parsed = parse_qr_uri(&qr_uri)?;
+        let attempt_id = Uuid::new_v4().to_string();
+        *self.qr_connect_status.lock().unwrap() = Some(QrConnectStatus {
+            attempt_id: attempt_id.clone(),
+            state: "connecting".into(),
+            host: None,
+            port: Some(parsed.port),
+            peer_fingerprint: Some(parsed.responder_fingerprint.clone()),
+            peer_nickname: Some(parsed.nickname.clone()),
+            trusted: false,
+            batch_id: None,
+            message: format!("正在连接「{}」并完成 mTLS 1.3 身份认证...", parsed.nickname),
+        });
+
+        let identity = self.identity.clone();
+        let nickname = self.nickname.read().unwrap().clone();
+        let store = self.store.clone();
+        let status_slot = self.qr_connect_status.clone();
+        let sends = self.sends.clone();
+        let links = self.server.links.clone();
+        let aid = attempt_id.clone();
+
+        self.rt_handle.spawn(async move {
+            match pair_via_qr(&parsed, &identity, &nickname, &store, trust_long_term).await {
+                Ok((host, port, resp)) => {
+                    let trusted = trust_long_term && resp.trusted_by_responder;
+                    if let Ok(addr) = format!("{host}:{port}").parse() {
+                        links.dial(addr, &resp.responder_fingerprint);
+                    }
+                    let mut batch_id: Option<String> = None;
+                    let mut send_err: Option<String> = None;
+
+                    if !paths.is_empty() {
+                        match sends.submit(
+                            host.clone(),
+                            port,
+                            resp.responder_nickname.clone(),
+                            Some(resp.responder_fingerprint.clone()),
+                            paths,
+                            trusted,
+                        ) {
+                            Ok(bid) => batch_id = Some(bid),
+                            Err(e) => send_err = Some(e.to_string()),
+                        }
+                    }
+
+                    let msg = if let Some(err) = send_err {
+                        format!("扫码认证成功，但启动发送失败：{err}")
+                    } else if batch_id.is_some() {
+                        format!(
+                            "扫码认证成功！正在向「{}」一键传输...",
+                            resp.responder_nickname
+                        )
+                    } else {
+                        format!(
+                            "扫码认证成功！已连接「{}」，选好文件即可一键发送",
+                            resp.responder_nickname
+                        )
+                    };
+
+                    *status_slot.lock().unwrap() = Some(QrConnectStatus {
+                        attempt_id: aid,
+                        state: "connected".into(),
+                        host: Some(host),
+                        port: Some(port),
+                        peer_fingerprint: Some(resp.responder_fingerprint),
+                        peer_nickname: Some(resp.responder_nickname),
+                        trusted,
+                        batch_id,
+                        message: msg,
+                    });
+                }
+                Err(err) => {
+                    *status_slot.lock().unwrap() = Some(QrConnectStatus {
+                        attempt_id: aid,
+                        state: "failed".into(),
+                        host: None,
+                        port: Some(parsed.port),
+                        peer_fingerprint: Some(parsed.responder_fingerprint),
+                        peer_nickname: Some(parsed.nickname),
+                        trusted: false,
+                        batch_id: None,
+                        message: err.to_string(),
+                    });
+                }
+            }
+        });
+
+        Ok(attempt_id)
     }
 
     pub fn ble_local_info(&self, can_host_ap: bool, can_join_ap: bool) -> Option<BleDeviceInfo> {
@@ -795,6 +1064,7 @@ impl ZTransferEngine {
         target_nickname: String,
     ) {
         *self.active_outbound_pin.lock().unwrap() = Some(ActiveOutboundPin {
+            transfer_id: None,
             session_id,
             pin_display,
             target_nickname,
@@ -858,7 +1128,48 @@ impl ZTransferEngine {
         Ok(action)
     }
 
+    /// Used only for collecting unused private copies on the local device.
+    /// A failed query must not be treated as an empty set.
+    pub fn retained_send_sources(&self) -> Result<Vec<PathBuf>> {
+        self.sends.retained_sources()
+    }
+
+    pub fn pause_transfer(&self, id: &str) -> Result<()> {
+        self.sends.stop(id, true)
+    }
+    pub fn resume_transfer(&self, id: &str) -> Result<()> {
+        self.sends.resume(id)
+    }
+    /// User-confirmed local action. Paths and file IDs come exclusively
+    /// from verified receiver records, never from the caller or the network.
+    pub async fn discard_received(&self, id: &str, folder: bool) -> Result<()> {
+        let row = self
+            .state_snapshot()
+            .transfers
+            .into_iter()
+            .find(|v| {
+                v.transfer_id == id
+                    && v.direction == "receive"
+                    && v.is_folder == folder
+                    && v.can_discard
+            })
+            .ok_or_else(|| CoreError::InvalidState("该接收任务不再允许丢弃".into()))?;
+        self.server
+            .discard_parts(crate::store::DiscardRequest {
+                id: row.transfer_id,
+                folder,
+                status: row.status,
+                committed: row.committed_bytes,
+                updated: row.updated_at,
+            })
+            .await
+    }
+
+    pub fn clear_history(&self) -> Result<()> {
+        self.sends.clear_finished()
+    }
     pub fn cancel_transfer(&self, transfer_id: &str) {
+        let _ = self.sends.stop(transfer_id, false);
         if let Some(flag) = self.cancel_flags.lock().unwrap().get(transfer_id) {
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
         }
@@ -877,263 +1188,18 @@ impl ZTransferEngine {
         paths: Vec<PathBuf>,
         trust_long_term: bool,
     ) -> Result<String> {
-        if paths.is_empty() {
-            return Err(CoreError::InvalidPath("请至少选择一个文件或文件夹".into()));
-        }
-        let addr: SocketAddr = format!("{host}:{port}")
-            .parse()
-            .map_err(|e| CoreError::Transport(format!("无效设备地址 {host}:{port}: {e}")))?;
-
-        let batch_id = Uuid::new_v4().to_string();
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        self.cancel_flags
-            .lock()
-            .unwrap()
-            .insert(batch_id.clone(), cancel_flag.clone());
-
-        let title = if paths.len() == 1 {
-            paths[0]
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("传输任务")
-                .to_string()
-        } else {
-            format!("{} 个项目", paths.len())
-        };
-
-        self.outbound_transfers.lock().unwrap().insert(
-            batch_id.clone(),
-            LiveTransferView {
-                transfer_id: batch_id.clone(),
-                direction: "upload".into(),
-                title: title.clone(),
-                committed_bytes: 0,
-                total_bytes: 0,
-                bytes_per_sec: 0.0,
-                compression_saved_bytes: 0,
-                status: "preparing".into(),
-                final_path: None,
-                last_error: None,
-            },
-        );
-
-        let identity = self.identity.clone();
-        let nickname = self.nickname.read().unwrap().clone();
-        let store = self.store.clone();
-        let pin_slot = self.active_outbound_pin.clone();
-        let out_map = self.outbound_transfers.clone();
-        let bid = batch_id.clone();
-
-        self.rt_handle.spawn(async move {
-            let run_res = async {
-                let paths_for_scan = paths.clone();
-                let scanned =
-                    tokio::task::spawn_blocking(move || scan_transfer_inputs(&paths_for_scan))
-                        .await
-                        .map_err(|e| CoreError::Transport(format!("扫描失败: {e}")))??;
-
-                if let Some(v) = out_map.lock().unwrap().get_mut(&bid) {
-                    v.total_bytes = scanned.total_bytes;
-                }
-
-                // Step 1: Resolve paired/trusted client OR run 6-digit PIN SPAKE2 pairing!
-                let existing_peer = match &trusted_fp {
-                    Some(fp) => store.get_paired_peer(fp)?,
-                    None => None,
-                };
-
-                let client = if let Some(peer) = existing_peer {
-                    ZTransferClient::new(
-                        addr,
-                        identity.clone(),
-                        peer.peer_fingerprint,
-                        peer.session_secret,
-                    )?
-                } else {
-                    let pin = generate_6_digit_pin();
-                    let pin_disp = format_pin(&pin);
-                    let preview = TransferPreview {
-                        summary: title.clone(),
-                        file_count: scanned.total_files,
-                        total_bytes: scanned.total_bytes,
-                    };
-                    let (pake, start_resp, observed_fp) =
-                        initiate_pin_pairing(addr, &identity, &nickname, preview, Some(pin))
-                            .await?;
-
-                    *pin_slot.lock().unwrap() = Some(ActiveOutboundPin {
-                        session_id: start_resp.session_id.clone(),
-                        pin_display: pin_disp,
-                        target_nickname: target_nickname.clone(),
-                        expires_at_unix: now_unix_secs() + PAIRING_PIN_TTL_SECS,
-                        status: "请在接收设备输入此 6 位配对码".into(),
-                    });
-
-                    if let Some(v) = out_map.lock().unwrap().get_mut(&bid) {
-                        v.status = "awaiting_pin".into();
-                    }
-
-                    let pair_res = complete_pin_pairing(
-                        addr,
-                        &identity,
-                        pake,
-                        &observed_fp,
-                        Duration::from_secs(PAIRING_PIN_TTL_SECS as u64),
-                        &store,
-                        trust_long_term,
-                    )
-                    .await;
-                    *pin_slot.lock().unwrap() = None;
-                    let (cli, _) = pair_res?;
-                    cli
-                };
-
-                if let Some(v) = out_map.lock().unwrap().get_mut(&bid) {
-                    v.status = "in_progress".into();
-                }
-
-                // Step 2: Upload files/folders with 3-tier adaptive compression & empty dir preservation.
-                // If receiver requires manual confirmation, retry propose politely for up to 90s!
-                let out_for_prog = out_map.clone();
-                let bid_for_prog = bid.clone();
-                let prog_cb = Arc::new(move |p: TransferProgress| {
-                    if let Some(v) = out_for_prog.lock().unwrap().get_mut(&bid_for_prog) {
-                        v.committed_bytes = p.committed_bytes.min(v.total_bytes.max(p.total_bytes));
-                        v.bytes_per_sec = p.bytes_per_sec;
-                    }
-                });
-
-                let mut wait_attempts = 0u32;
-                let summary = loop {
-                    match client
-                        .upload_paths(
-                            bid.clone(),
-                            &paths,
-                            DEFAULT_CHUNK_SIZE,
-                            ConflictPolicy::Rename,
-                            cancel_flag.clone(),
-                            Some(prog_cb.clone()),
-                        )
-                        .await
-                    {
-                        Ok(s) => break s,
-                        Err(CoreError::TransferRejected(msg))
-                            if msg.contains("等待接收方") && wait_attempts < 90 =>
-                        {
-                            wait_attempts += 1;
-                            if let Some(v) = out_map.lock().unwrap().get_mut(&bid) {
-                                v.status = "awaiting_accept".into();
-                            }
-                            tokio::time::sleep(Duration::from_secs(1)).await;
-                        }
-                        Err(e) => return Err(e),
-                    }
-                };
-
-                if let Some(v) = out_map.lock().unwrap().get_mut(&bid) {
-                    v.committed_bytes = summary.total_bytes;
-                    v.total_bytes = summary.total_bytes;
-                    v.compression_saved_bytes = summary.compression_saved_bytes;
-                    v.status = "completed".into();
-                    v.final_path = summary.resolved_root_folder;
-                }
-                Ok::<(), CoreError>(())
-            }
-            .await;
-
-            if let Err(err) = run_res {
-                *pin_slot.lock().unwrap() = None;
-                if let Some(v) = out_map.lock().unwrap().get_mut(&bid) {
-                    v.status = "failed".into();
-                    v.last_error = Some(err.to_string());
-                }
-            }
-        });
-
-        Ok(batch_id)
-    }
-
-    pub fn state_snapshot(&self) -> EngineStateSnapshot {
-        let recv = self.receive_dir.read().unwrap().clone();
-        let free = available_disk_space(&recv).unwrap_or(0);
-        let peers = self.store.list_paired_peers().unwrap_or_default();
-        let trusted_peers = peers
-            .into_iter()
-            .filter(|p| p.trusted)
-            .map(|p| TrustedPeerView {
-                fingerprint_short: p.peer_fingerprint.chars().take(12).collect(),
-                fingerprint: p.peer_fingerprint,
-                nickname: p.display_name,
-                trusted: p.trusted,
-                auto_accept: p.auto_accept,
-                default_save_dir: p.default_save_dir,
-            })
-            .collect();
-
-        let mut transfers: Vec<LiveTransferView> = self
-            .outbound_transfers
-            .lock()
-            .unwrap()
-            .values()
-            .cloned()
-            .collect();
-
-        for offer in self.store.list_all_pull_offers().unwrap_or_default() {
-            let committed = if offer.status == TransferStatus::Completed {
-                offer.manifest.size_bytes
-            } else {
-                0
-            };
-            transfers.push(LiveTransferView {
-                transfer_id: offer.transfer_id,
-                direction: "upload".into(),
-                title: offer.manifest.relative_path,
-                committed_bytes: committed,
-                total_bytes: offer.manifest.size_bytes,
-                bytes_per_sec: 0.0,
-                compression_saved_bytes: 0,
-                status: offer.status.as_str().to_string(),
-                final_path: None,
-                last_error: None,
-            });
-        }
-
-        for rec in self.store.list_transfers().unwrap_or_default() {
-            transfers.push(LiveTransferView {
-                transfer_id: rec.transfer_id,
-                direction: "receive".into(),
-                title: rec.manifest.relative_path,
-                committed_bytes: rec.committed_bytes,
-                total_bytes: rec.manifest.size_bytes,
-                bytes_per_sec: 0.0,
-                compression_saved_bytes: 0,
-                status: rec.status.as_str().to_string(),
-                final_path: rec.final_path,
-                last_error: rec.last_error,
-            });
-        }
-
-        let mut pending_pairings = self.server.pairing.list_pending();
-        pending_pairings.extend(self.direct_link.list_pending_ble_pairings());
-
-        EngineStateSnapshot {
-            nickname: self.nickname.read().unwrap().clone(),
-            visibility: self.discovery.visibility(),
-            listen_port: self.listen_port(),
-            receive_dir: recv.to_string_lossy().to_string(),
-            free_space_bytes: free,
-            discovery_warning: self.discovery.warning(),
-            nearby_devices: self.discovery.list_devices(),
-            ble_peers: self.direct_link.list_ble_peers(),
-            trusted_peers,
-            pending_pairings,
-            pending_incoming_transfers: self.pending_incoming.lock().unwrap().clone(),
-            active_outbound_pin: self.active_outbound_pin.lock().unwrap().clone(),
-            transfers,
-        }
+        self.sends.submit(
+            host,
+            port,
+            target_nickname,
+            trusted_fp,
+            paths,
+            trust_long_term,
+        )
     }
 
     pub async fn shutdown(self) {
+        self.sends.shutdown().await;
         self.stop_direct_pull_watcher();
         self.discovery.shutdown().await;
         self.server.shutdown().await;

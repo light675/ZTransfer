@@ -1,6 +1,6 @@
 {
   "name": "libztransfer_napi.so",
   "types": "./index.d.ts",
-  "version": "0.2.0",
+  "version": "0.8.8",
   "description": "Type declarations for ZTransfer Rust N-API core library"
 }

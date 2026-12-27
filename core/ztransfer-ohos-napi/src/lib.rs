@@ -9,7 +9,7 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use ztransfer_core::direct_link::{
     generate_temp_ap_identity, BleDeviceInfo, DirectApCredentials, DirectApRole, DirectLinkPacket,
 };
@@ -17,7 +17,7 @@ use ztransfer_core::discovery::{VisibilityMode, DEFAULT_DISCOVERY_PORT};
 use ztransfer_core::engine::ZTransferEngine;
 
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-static ENGINE: OnceLock<Mutex<Option<ZTransferEngine>>> = OnceLock::new();
+static ENGINE: OnceLock<Mutex<Option<Arc<ZTransferEngine>>>> = OnceLock::new();
 
 fn runtime() -> &'static tokio::runtime::Runtime {
     RUNTIME.get_or_init(|| {
@@ -29,8 +29,17 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-fn engine_slot() -> &'static Mutex<Option<ZTransferEngine>> {
+fn engine_slot() -> &'static Mutex<Option<Arc<ZTransferEngine>>> {
     ENGINE.get_or_init(|| Mutex::new(None))
+}
+
+fn get_engine_arc() -> Result<Arc<ZTransferEngine>, String> {
+    engine_slot()
+        .lock()
+        .unwrap()
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| "ZTransfer engine not initialized".to_string())
 }
 
 #[derive(Deserialize)]
@@ -40,6 +49,8 @@ struct InitArgs {
     nickname: String,
     #[serde(default = "default_disc_port")]
     discovery_port: u16,
+    #[serde(default)]
+    compact: bool,
 }
 
 fn default_disc_port() -> u16 {
@@ -64,10 +75,39 @@ struct SendPathsArgs {
 }
 
 #[derive(Deserialize)]
+struct HotspotAddressArgs {
+    owner: std::net::Ipv4Addr,
+    key: String,
+    port: u16,
+}
+
+#[derive(Deserialize)]
+struct GenerateQrArgs {
+    ttl_secs: Option<i64>,
+    #[serde(default)]
+    trust_long_term: bool,
+}
+
+#[derive(Deserialize)]
+struct ConnectViaQrArgs {
+    qr_uri: String,
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    trust_long_term: bool,
+}
+
+#[derive(Deserialize)]
 struct AutoAcceptArgs {
     fingerprint: String,
     auto_accept: bool,
     default_save_dir: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DiscardArgs {
+    transfer_id: String,
+    is_folder: bool,
 }
 
 #[derive(Deserialize)]
@@ -149,6 +189,28 @@ struct BleRoleSwapReplyArgs {
     hosted_creds: DirectApCredentials,
 }
 
+/// Used only by the Windows stdio test example. Not an N-API command.
+/// Exercise the production QR renderer and single-use session, never the radio.
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn emulator_hotspot(host: &str) -> Result<Value, String> {
+    use ztransfer_core::qr_pair::hotspot::{Host, Network};
+    let engine = get_engine_arc()?;
+    if !engine.is_loopback_only() {
+        return Err("test pairing requires a loopback-only listener".into());
+    }
+    let role = match host {
+        "pc" => Host::Pc,
+        "phone" => Host::Phone,
+        _ => return Err("bad role".into()),
+    };
+    let offer = engine
+        .generate_hotspot_pairing(&Network::fresh(), role, false)
+        .map_err(|e| e.to_string())?;
+    Ok(json!({"qr_svg":offer.qr_svg,"session_id":offer.session_id,
+              "fingerprint_short":&engine.identity.fingerprint[..12]}))
+}
+
 /// Platform-independent JSON command dispatcher (callable from N-API on OHOS and unit-tested on Linux).
 pub fn invoke_json(cmd: &str, payload_json: &str) -> String {
     match dispatch(cmd, payload_json) {
@@ -156,6 +218,10 @@ pub fn invoke_json(cmd: &str, payload_json: &str) -> String {
         Err(msg) => json!({ "ok": false, "error": msg }).to_string(),
     }
 }
+
+// Return the native component's own release on boot, so a partial DevEco
+// update can be diagnosed without adding work to the polling path.
+const NATIVE_BUILD: &str = concat!("ZTBridge/", env!("CARGO_PKG_VERSION"), "/v1");
 
 fn dispatch(cmd: &str, payload_json: &str) -> Result<Value, String> {
     match cmd {
@@ -172,17 +238,29 @@ fn dispatch(cmd: &str, payload_json: &str) -> Result<Value, String> {
                         args.discovery_port,
                     ))
                     .map_err(|e| e.to_string())?;
-                *guard = Some(eng);
+                *guard = Some(Arc::new(eng));
             }
-            let eng = guard.as_ref().unwrap();
-            serde_json::to_value(eng.state_snapshot()).map_err(|e| e.to_string())
+            let eng = guard.as_ref().unwrap().clone();
+            drop(guard);
+            let snapshot = if args.compact {
+                eng.home_snapshot()
+            } else {
+                eng.state_snapshot()
+            };
+            let mut data = serde_json::to_value(snapshot).map_err(|e| e.to_string())?;
+            data["native_build"] = Value::String(NATIVE_BUILD.to_owned());
+            Ok(data)
         }
-        "get_state" => {
-            let guard = engine_slot().lock().unwrap();
-            let eng = guard
-                .as_ref()
-                .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
-            serde_json::to_value(eng.state_snapshot()).map_err(|e| e.to_string())
+        "get_state" | "get_home_state" => {
+            // Do not hold the singleton slot while querying or serializing a
+            // long history. Consent and cancel actions need the same handle.
+            let eng = get_engine_arc()?;
+            let snapshot = if cmd == "get_home_state" {
+                eng.home_snapshot()
+            } else {
+                eng.state_snapshot()
+            };
+            serde_json::to_value(snapshot).map_err(|e| e.to_string())
         }
         "set_visibility" => {
             let mode_str = payload_json.trim().trim_matches('"');
@@ -452,6 +530,10 @@ fn dispatch(cmd: &str, payload_json: &str) -> Result<Value, String> {
             .map_err(|e| e.to_string())?;
             Ok(json!({ "updated": true }))
         }
+        "disconnect_peer" => {
+            get_engine_arc()?.disconnect_peer(payload_json.trim().trim_matches('"'));
+            Ok(json!(true))
+        }
         "revoke_peer" => {
             let fp = payload_json.trim().trim_matches('"');
             let guard = engine_slot().lock().unwrap();
@@ -482,6 +564,38 @@ fn dispatch(cmd: &str, payload_json: &str) -> Result<Value, String> {
                 .map_err(|e| e.to_string())?;
             Ok(json!({ "batch_id": batch_id }))
         }
+        "pause_transfer" | "resume_transfer" => {
+            let tid = payload_json.trim().trim_matches('"');
+            let eng = get_engine_arc()?;
+            if cmd == "pause_transfer" {
+                eng.pause_transfer(tid)
+            } else {
+                eng.resume_transfer(tid)
+            }
+            .map_err(|e| e.to_string())?;
+            Ok(json!({"ok":true}))
+        }
+        "retained_send_sources" => {
+            let paths = get_engine_arc()?
+                .retained_send_sources()
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(paths).map_err(|e| e.to_string())
+        }
+        "discard_transfer" => {
+            let args: DiscardArgs =
+                serde_json::from_str(payload_json).map_err(|_| "接收任务信息无效".to_string())?;
+            let engine = get_engine_arc()?;
+            runtime()
+                .block_on(engine.discard_received(&args.transfer_id, args.is_folder))
+                .map_err(|e| e.to_string())?;
+            Ok(json!({"discarded": true}))
+        }
+        "clear_history" => {
+            get_engine_arc()?
+                .clear_history()
+                .map_err(|e| e.to_string())?;
+            Ok(json!({"ok":true}))
+        }
         "cancel_transfer" => {
             let tid = payload_json.trim().trim_matches('"');
             let guard = engine_slot().lock().unwrap();
@@ -490,6 +604,45 @@ fn dispatch(cmd: &str, payload_json: &str) -> Result<Value, String> {
                 .ok_or_else(|| "ZTransfer engine not initialized".to_string())?;
             eng.cancel_transfer(tid);
             Ok(json!({ "cancelled": true }))
+        }
+        "revoke_qr_pairing" => {
+            get_engine_arc()?.revoke_qr_pairing();
+            Ok(json!({"ok":true}))
+        }
+        "hotspot_address" => {
+            let args: HotspotAddressArgs =
+                serde_json::from_str(payload_json).map_err(|_| "热点参数无效")?;
+            let result = get_engine_arc()?.hotspot_address(&args.key, args.port, args.owner);
+            Ok(json!(result.map(|v| v.to_string()).unwrap_or_default()))
+        }
+        "generate_qr_pairing" => {
+            let args: GenerateQrArgs =
+                serde_json::from_str(payload_json).map_err(|_| "二维码参数不正确".to_string())?;
+            let eng = get_engine_arc()?;
+            let offer = eng.generate_qr_pairing(args.ttl_secs, args.trust_long_term);
+            serde_json::to_value(offer).map_err(|e| e.to_string())
+        }
+        "connect_via_qr" => {
+            let args: ConnectViaQrArgs =
+                serde_json::from_str(payload_json).map_err(|e| format!("bad qr args: {e}"))?;
+            // Release engine_slot mutex BEFORE blocking on network mTLS handshake!
+            let eng = get_engine_arc()?;
+            let paths: Vec<PathBuf> = args.paths.into_iter().map(PathBuf::from).collect();
+            let res = runtime()
+                .block_on(eng.connect_via_qr(&args.qr_uri, paths, args.trust_long_term))
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(res).map_err(|e| e.to_string())
+        }
+        "start_connect_via_qr" => {
+            let args: ConnectViaQrArgs =
+                serde_json::from_str(payload_json).map_err(|e| format!("bad qr args: {e}"))?;
+            let eng = get_engine_arc()?;
+            let _rt = runtime().enter();
+            let paths: Vec<PathBuf> = args.paths.into_iter().map(PathBuf::from).collect();
+            let attempt_id = eng
+                .start_connect_via_qr(args.qr_uri, paths, args.trust_long_term)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "attempt_id": attempt_id }))
         }
         other => Err(format!("unknown native command: {other}")),
     }

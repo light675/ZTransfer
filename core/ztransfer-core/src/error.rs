@@ -41,12 +41,21 @@ impl ErrorCode {
     }
 }
 
+/// Optional detail for peers that can show the actual space deficit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageNeeded {
+    pub needed_bytes: u64,
+    pub available_bytes: u64,
+}
+
 /// JSON error envelope returned by the ztransfer/1 HTTP API.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiError {
     pub error_code: ErrorCode,
     pub message: String,
     pub recoverable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<StorageNeeded>,
 }
 
 impl ApiError {
@@ -55,6 +64,7 @@ impl ApiError {
             error_code,
             message: message.into(),
             recoverable,
+            storage: None,
         }
     }
 }
@@ -121,6 +131,17 @@ pub enum CoreError {
 }
 
 impl CoreError {
+    /// A volume may fill between the space check and a write, flush or
+    /// SQLite commit. These failures do not include a reliable byte count.
+    pub(crate) fn disk_full(&self) -> bool {
+        match self {
+            Self::InsufficientStorage { .. } => true,
+            Self::Io(err) => err.kind() == std::io::ErrorKind::StorageFull,
+            Self::Sqlite(err) => err.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull),
+            _ => false,
+        }
+    }
+
     pub fn to_api_error(&self) -> ApiError {
         match self {
             Self::InvalidPath(m) => ApiError::new(ErrorCode::InvalidPath, m, false),
@@ -134,9 +155,23 @@ impl CoreError {
             Self::ChunkConflict(m) => ApiError::new(ErrorCode::ChunkConflict, m, false),
             Self::TempFileCorrupted(m) => ApiError::new(ErrorCode::TempFileCorrupted, m, true),
             Self::ChecksumMismatch(m) => ApiError::new(ErrorCode::ChecksumMismatch, m, true),
-            Self::InsufficientStorage { .. } => {
-                ApiError::new(ErrorCode::InsufficientStorage, self.to_string(), true)
+            Self::InsufficientStorage {
+                needed_bytes,
+                available_bytes,
+            } => {
+                let mut error =
+                    ApiError::new(ErrorCode::InsufficientStorage, self.to_string(), true);
+                error.storage = Some(StorageNeeded {
+                    needed_bytes: *needed_bytes,
+                    available_bytes: *available_bytes,
+                });
+                error
             }
+            other if other.disk_full() => ApiError::new(
+                ErrorCode::InsufficientStorage,
+                "接收端空间不足，请清理空间后继续",
+                true,
+            ),
             Self::InvalidState(m) => ApiError::new(ErrorCode::InvalidState, m, true),
             _ => ApiError::new(ErrorCode::InternalError, self.to_string(), true),
         }
@@ -153,10 +188,19 @@ impl CoreError {
             ErrorCode::ChunkConflict => Self::ChunkConflict(err.message),
             ErrorCode::TempFileCorrupted => Self::TempFileCorrupted(err.message),
             ErrorCode::ChecksumMismatch => Self::ChecksumMismatch(err.message),
-            ErrorCode::InsufficientStorage => Self::InsufficientStorage {
-                needed_bytes: 0,
-                available_bytes: 0,
-            },
+            ErrorCode::InsufficientStorage => {
+                let info = err
+                    .storage
+                    .or_else(|| legacy_space(&err.message))
+                    .unwrap_or(StorageNeeded {
+                        needed_bytes: 0,
+                        available_bytes: 0,
+                    });
+                Self::InsufficientStorage {
+                    needed_bytes: info.needed_bytes,
+                    available_bytes: info.available_bytes,
+                }
+            }
             ErrorCode::InvalidState => Self::InvalidState(err.message),
             ErrorCode::InternalError => Self::Transport(err.message),
         }
@@ -164,3 +208,62 @@ impl CoreError {
 }
 
 pub type Result<T> = std::result::Result<T, CoreError>;
+
+// v0.6 transmitted only the display string. Accept its exact format.
+fn legacy_space(message: &str) -> Option<StorageNeeded> {
+    let (need, available) = message
+        .strip_prefix("insufficient storage: need ")?
+        .strip_suffix(" bytes")?
+        .split_once(" bytes, available ")?;
+    Some(StorageNeeded {
+        needed_bytes: need.parse().ok()?,
+        available_bytes: available.parse().ok()?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disk_space_round_trip_and_legacy_peer() {
+        let local = CoreError::InsufficientStorage {
+            needed_bytes: 8_589_934_592,
+            available_bytes: 342_881_280,
+        };
+        let mut json = serde_json::to_value(local.to_api_error()).unwrap();
+        assert_eq!(json["storage"]["needed_bytes"], 8_589_934_592u64);
+        for _ in 0..2 {
+            let incoming: ApiError = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(
+                CoreError::from_api_error(incoming).to_string(),
+                local.to_string()
+            );
+            json.as_object_mut().unwrap().remove("storage");
+        }
+        let other = serde_json::to_value(CoreError::Cancelled.to_api_error()).unwrap();
+        assert!(other.get("storage").is_none());
+    }
+}
+
+#[cfg(test)]
+mod write_errors {
+    use super::*;
+    #[test]
+    fn write_failure_no_space_on_flush_or_database_reaches_sender_as_507() {
+        for e in [
+            CoreError::Io(std::io::Error::from(std::io::ErrorKind::StorageFull)),
+            CoreError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                None,
+            )),
+        ] {
+            let api = e.to_api_error();
+            assert_eq!(api.error_code.http_status().as_u16(), 507);
+            assert!(matches!(
+                CoreError::from_api_error(api),
+                CoreError::InsufficientStorage { .. }
+            ));
+        }
+    }
+}

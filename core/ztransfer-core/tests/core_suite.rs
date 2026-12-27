@@ -182,6 +182,30 @@ async fn test_chunk_boundaries_minus_exact_plus_one() {
     server.shutdown().await;
 }
 
+// Avoid allocating gigabytes of zeroes per test on NTFS. This controls
+// only newly created test fixtures and never changes production files.
+fn sparse_fixture(_file: &File) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::{Ioctl::FSCTL_SET_SPARSE, IO::DeviceIoControl};
+        let mut returned = 0;
+        // SAFETY: synchronous ioctl, valid borrowed handle, no input or output buffers.
+        unsafe {
+            DeviceIoControl(
+                _file.as_raw_handle(),
+                FSCTL_SET_SPARSE,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_over_4gib_64bit_offset_storage_sqlite_and_mtls_chunk_put() {
     let (dir, _sid, _cid, store, server, client) =
@@ -202,6 +226,7 @@ async fn test_over_4gib_64bit_offset_storage_sqlite_and_mtls_chunk_put() {
         .truncate(true)
         .open(&sparse_path)
         .unwrap();
+    sparse_fixture(&f);
     f.set_len(size_bytes).unwrap();
 
     let chunk_511_offset = 511u64 * u64::from(chunk_size); // 4 GiB - 8 MiB
@@ -235,7 +260,7 @@ async fn test_over_4gib_64bit_offset_storage_sqlite_and_mtls_chunk_put() {
     // Register transfer in server store directly & PUT chunk 512 and chunk 515 over real mTLS!
     let transfer_id = "tx-over-4gib";
     let temp_path = staging_temp_path(&dir.path().join("recv"), transfer_id).unwrap();
-    let _ = open_staging_file(&temp_path).unwrap();
+    sparse_fixture(&open_staging_file(&temp_path).unwrap());
     store
         .create_transfer(&TransferRecord {
             transfer_id: transfer_id.into(),
@@ -262,7 +287,7 @@ async fn test_over_4gib_64bit_offset_storage_sqlite_and_mtls_chunk_put() {
     // Re-create cleanly with exact client_fp under a fresh transfer_id.
     let tid2 = "tx-over-4gib-mtls";
     let temp_path2 = staging_temp_path(&dir.path().join("recv"), tid2).unwrap();
-    let _ = open_staging_file(&temp_path2).unwrap();
+    sparse_fixture(&open_staging_file(&temp_path2).unwrap());
     store
         .create_transfer(&TransferRecord {
             transfer_id: tid2.into(),
@@ -364,8 +389,7 @@ async fn test_out_of_order_duplicate_and_bad_digest_chunks() {
     let manifest = build_file_manifest(&src, "bad.bin", chunk_size).unwrap();
     let tid = "tx-bad-chunk";
     let token = client.make_auth_token(tid, TransferDirection::Upload, 300);
-    // Propose first via a minimal upload? Actually propose by uploading chunk 0 fails until proposed;
-    // let's propose cleanly via custom empty order? Better: test wrong digest & bounds on an active transfer.
+    // A cancelled operation must not create even an empty remote job.
     let err = client
         .upload_file(UploadOptions {
             transfer_id: tid.into(),
@@ -375,14 +399,36 @@ async fn test_out_of_order_duplicate_and_bad_digest_chunks() {
             conflict_policy: ConflictPolicy::Rename,
             token_ttl_secs: 300,
             max_retries: 0,
-            cancel_flag: Arc::new(AtomicBool::new(true)), // cancels right after propose
+            cancel_flag: Arc::new(AtomicBool::new(true)),
             custom_chunk_order: None,
             override_auth_token: None,
             progress_cb: None,
         })
         .await;
     assert!(matches!(err, Err(CoreError::Cancelled)));
+    assert!(store.get_transfer(tid).unwrap().is_none());
 
+    // Prepare an independent, active receiver fixture for raw PUT tests.
+    let temp_path = staging_temp_path(&dir.path().join("recv"), tid).unwrap();
+    open_staging_file(&temp_path).unwrap();
+    store
+        .create_transfer(&TransferRecord {
+            transfer_id: tid.into(),
+            direction: TransferDirection::Upload,
+            peer_fingerprint: store.list_paired_peers().unwrap()[0]
+                .peer_fingerprint
+                .clone(),
+            manifest: manifest.clone(),
+            conflict_policy: ConflictPolicy::Rename,
+            status: ztransfer_core::protocol::TransferStatus::InProgress,
+            committed_bytes: 0,
+            temp_path: temp_path.to_string_lossy().into_owned(),
+            candidate_final_path: None,
+            final_path: None,
+            final_sha256: None,
+            last_error: None,
+        })
+        .unwrap();
     let chunk0 = Bytes::from(data[..chunk_size as usize].to_vec());
     // 1) Bad SHA-256 -> ChecksumMismatch
     let bad_sha_err = client
@@ -456,6 +502,29 @@ async fn test_out_of_order_duplicate_and_bad_digest_chunks() {
         &data[..chunk_size as usize]
     );
 
+    // An otherwise authentic late write cannot change the staged file
+    // after a pause. Validate both the SQLite count and the actual bytes.
+    client.cancel_upload(tid, false).await.unwrap();
+    let late = Bytes::copy_from_slice(&data[chunk_size as usize..2 * chunk_size as usize]);
+    let error = client
+        .put_chunk_raw(
+            tid,
+            1,
+            chunk_size.into(),
+            chunk_size,
+            &sha256_bytes(&late),
+            &manifest.file_version_hash,
+            &token,
+            late,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, CoreError::InvalidState(_)));
+    assert_eq!(std::fs::read(&rec.temp_path).unwrap(), on_disk);
+    assert_eq!(
+        store.get_transfer(tid).unwrap().unwrap().committed_bytes,
+        chunk_size as u64
+    );
     server.shutdown().await;
 }
 
@@ -869,3 +938,321 @@ async fn test_silent_midfile_mutation_caught_by_committed_sample_hashes() {
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn every_confirmed_chunk_is_bound_to_the_source_on_resume() {
+    use std::io::{Seek, SeekFrom, Write};
+    let (dir, _, _, store, server, client) =
+        setup_paired_env(AcceptPolicy::AutoAccept, FaultInjector::none()).await;
+    let size = 512 * 1024;
+    let data = deterministic_bytes(size * 12, 79);
+    let src = dir.path().join("source-v1.bin");
+    std::fs::write(&src, &data).unwrap();
+    let modified = std::fs::metadata(&src).unwrap().modified().unwrap();
+    let manifest = build_file_manifest(&src, "source-v1.bin", size as u32).unwrap();
+    let id = "confirmed-10";
+    let temp = staging_temp_path(&dir.path().join("recv"), id).unwrap();
+    std::fs::write(&temp, &data[..size * 10]).unwrap();
+    let paired = store.list_paired_peers().unwrap().remove(0);
+    store
+        .create_transfer(&TransferRecord {
+            transfer_id: id.into(),
+            direction: TransferDirection::Upload,
+            peer_fingerprint: paired.peer_fingerprint,
+            manifest,
+            conflict_policy: ConflictPolicy::Rename,
+            status: ztransfer_core::protocol::TransferStatus::InProgress,
+            committed_bytes: 0,
+            temp_path: temp.to_string_lossy().into_owned(),
+            candidate_final_path: None,
+            final_path: None,
+            final_sha256: None,
+            last_error: None,
+        })
+        .unwrap();
+    for idx in 0..10 {
+        let offset = idx * size;
+        store
+            .record_committed_chunk(
+                id,
+                idx as u64,
+                offset as u64,
+                size as u32,
+                &sha256_bytes(&data[offset..offset + size]),
+            )
+            .unwrap();
+    }
+    // Chunk 4 is outside both head/tail and the old three sampled chunks.
+    let mut f = OpenOptions::new().write(true).open(&src).unwrap();
+    f.seek(SeekFrom::Start((size * 4 + 7) as u64)).unwrap();
+    f.write_all(b"changed").unwrap();
+    f.set_modified(modified).unwrap();
+    drop(f);
+    let err = client
+        .upload_file(UploadOptions {
+            transfer_id: id.into(),
+            source_path: src,
+            relative_path: "source-v1.bin".into(),
+            chunk_size: size as u32,
+            conflict_policy: ConflictPolicy::Rename,
+            token_ttl_secs: 300,
+            max_retries: 0,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            custom_chunk_order: None,
+            override_auth_token: None,
+            progress_cb: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::SourceFileChanged(_)), "{err}");
+    assert_eq!(
+        store.get_committed_chunks(id).unwrap().len(),
+        10,
+        "must stop before sending any new chunk"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn folder_crash_between_two_published_files_is_idempotent() {
+    use ztransfer_core::fault::{FaultAction, FaultPoint, FaultRule};
+    let fi = FaultInjector::with_rule(FaultRule::new(
+        FaultPoint::AfterFileCommitBeforeFinalizeDb,
+        Some(1),
+        FaultAction::ReturnError,
+    ));
+    let (dir, sid, cid, store, server, client) =
+        setup_paired_env(AcceptPolicy::AutoAccept, fi).await;
+    let tree = dir.path().join("draft");
+    std::fs::create_dir_all(tree.join("empty")).unwrap();
+    for i in 0..6 {
+        std::fs::write(tree.join(format!("{i}.txt")), format!("内容 {i}")).unwrap();
+    }
+    let paths = [tree];
+    let id = "interrupted-folder";
+    let failed = client
+        .upload_paths(
+            id.into(),
+            &paths,
+            DEFAULT_CHUNK_SIZE,
+            ConflictPolicy::Rename,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await;
+    assert!(
+        failed.is_err(),
+        "injection after the second file must trigger"
+    );
+    let saved = dir.path().join("recv/draft");
+    assert!(saved.join("0.txt").is_file());
+    assert!(saved.join("1.txt").is_file());
+    assert!(!saved.join("2.txt").exists());
+    server.shutdown().await;
+    drop(client);
+    drop(store);
+    let store = StateStore::open(&dir.path().join("server.db")).unwrap();
+    let secret = store
+        .get_paired_peer(&cid.fingerprint)
+        .unwrap()
+        .unwrap()
+        .session_secret;
+    let srv = start_server(ServerConfig {
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        receive_dir: dir.path().join("recv"),
+        identity: sid.clone(),
+        store: store.clone(),
+        accept_policy: AcceptPolicy::RejectAll("must reuse the original consent".into()),
+        fault_injector: FaultInjector::none(),
+    })
+    .await
+    .unwrap();
+    let client = ZTransferClient::new(srv.local_addr, cid, sid.fingerprint, secret).unwrap();
+    for expected in [1, 0] {
+        let ok = client
+            .upload_paths(
+                id.into(),
+                &paths,
+                DEFAULT_CHUNK_SIZE,
+                ConflictPolicy::Rename,
+                Arc::new(AtomicBool::new(false)),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.small_bundles_sent, expected);
+        assert_eq!(std::fs::read_dir(&saved).unwrap().count(), 7);
+        for i in 0..6 {
+            assert_eq!(
+                std::fs::read_to_string(saved.join(format!("{i}.txt"))).unwrap(),
+                format!("内容 {i}")
+            );
+        }
+        assert!(saved.join("empty").is_dir());
+    }
+    assert_eq!(
+        store.get_batch(id).unwrap().unwrap().status.as_str(),
+        "completed"
+    );
+    let source = paths[0].join("2.txt");
+    let old = std::fs::metadata(&source).unwrap().modified().unwrap();
+    std::fs::write(&source, "修改 2").unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(&source)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let changed = client
+        .upload_paths(
+            id.into(),
+            &paths,
+            DEFAULT_CHUNK_SIZE,
+            ConflictPolicy::Rename,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await;
+    assert!(matches!(changed, Err(CoreError::SourceFileChanged(_))));
+    assert_eq!(
+        std::fs::read_to_string(saved.join("2.txt")).unwrap(),
+        "内容 2"
+    );
+    srv.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn concurrent_folder_io_recovers_an_interrupted_group_and_skips_committed_group() {
+    use ztransfer_core::fault::{FaultAction, FaultPoint, FaultRule};
+    let fi = FaultInjector::with_rule(FaultRule::new(
+        FaultPoint::AfterFileCommitBeforeFinalizeDb,
+        Some(7),
+        FaultAction::ReturnError,
+    ));
+    let (tmp, _, _, store, server, client) = setup_paired_env(AcceptPolicy::AutoAccept, fi).await;
+    let root = tmp.path().join("parallel");
+    std::fs::create_dir_all(&root).unwrap();
+    let files = 501;
+    for index in 0..files {
+        std::fs::write(
+            root.join(format!("part-{index:03}.txt")),
+            format!("row {index}"),
+        )
+        .unwrap();
+    }
+    let inputs = [root];
+    let run = || {
+        client.upload_paths(
+            "parallel-folder".into(),
+            &inputs,
+            DEFAULT_CHUNK_SIZE,
+            ConflictPolicy::Rename,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+    };
+    assert!(run().await.is_err());
+    let interrupted = store.get_batch("parallel-folder").unwrap().unwrap();
+    assert_eq!(
+        interrupted.status,
+        ztransfer_core::protocol::TransferStatus::PausedCancelled
+    );
+    let saved = tmp.path().join("recv/parallel");
+    let count = std::fs::read_dir(&saved).unwrap().count();
+    assert!(count > 0 && count < files);
+    assert!(store
+        .get_committed_bundles("parallel-folder")
+        .unwrap()
+        .is_empty());
+    let next = run().await.unwrap();
+    assert_eq!(next.small_bundles_sent, 2);
+    assert_eq!(
+        store.get_batch("parallel-folder").unwrap().unwrap().status,
+        ztransfer_core::protocol::TransferStatus::Completed
+    );
+    assert_eq!(run().await.unwrap().small_bundles_sent, 0);
+    assert_eq!(std::fs::read_dir(&saved).unwrap().count(), files);
+    for index in 0..files {
+        assert_eq!(
+            std::fs::read_to_string(saved.join(format!("part-{index:03}.txt"))).unwrap(),
+            format!("row {index}")
+        );
+    }
+    let staged = tmp.path().join("recv/.ztransfer-staging");
+    assert_eq!(std::fs::read_dir(staged).unwrap().count(), 0);
+    assert_eq!(
+        store.get_committed_bundles("parallel-folder").unwrap(),
+        [0, 1]
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn disk_full_in_a_folder_member_pauses_the_visible_job_before_and_after_proposal() {
+    use ztransfer_core::fault::{FaultAction, FaultPoint, FaultRule};
+    use ztransfer_core::protocol::TransferStatus;
+
+    for point in [Some(0), None] {
+        let fi = FaultInjector::with_rule(FaultRule::new(
+            FaultPoint::SimulatedDiskFull,
+            point,
+            FaultAction::ReturnError,
+        ));
+        let (tmp, _, _, store, server, client) =
+            setup_paired_env(AcceptPolicy::AutoAccept, fi).await;
+        let folder = tmp.path().join("mixed");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("first.txt"), "ok").unwrap();
+        let content = vec![0x61; 1024 * 1024 + 321];
+        std::fs::write(folder.join("large.bin"), &content).unwrap();
+        let inputs = [folder];
+        let send = || {
+            client.upload_paths(
+                "mixed-directory".into(),
+                &inputs,
+                DEFAULT_CHUNK_SIZE,
+                ConflictPolicy::Rename,
+                Arc::new(AtomicBool::new(false)),
+                None,
+            )
+        };
+        assert!(matches!(
+            send().await,
+            Err(CoreError::InsufficientStorage { .. })
+        ));
+        assert_eq!(
+            store.get_batch("mixed-directory").unwrap().unwrap().status,
+            TransferStatus::PausedInsufficientStorage,
+            "point {point:?}"
+        );
+        assert_eq!(store.get_committed_bundles("mixed-directory").unwrap(), [0]);
+        let result = send().await.unwrap();
+        assert_eq!(result.small_bundles_sent, 0);
+        assert_eq!(
+            store.get_batch("mixed-directory").unwrap().unwrap().status,
+            TransferStatus::Completed
+        );
+        let saved = tmp.path().join("recv/mixed");
+        assert_eq!(std::fs::read(saved.join("large.bin")).unwrap(), content);
+        assert_eq!(std::fs::read_dir(saved).unwrap().count(), 2);
+        server.shutdown().await;
+    }
+}
+
+#[path = "core_suite/receive_failure.rs"]
+mod receive_failure;
+
+#[path = "core_suite/pull_window.rs"]
+mod pull_window;
+
+#[path = "core_suite/roots.rs"]
+mod roots;
+
+#[path = "core_suite/prefetch.rs"]
+mod prefetch;
+
+#[path = "core_suite/upload_version.rs"]
+mod upload_version;
+
+#[path = "core_suite/member_window.rs"]
+mod member_window;

@@ -56,3 +56,15 @@ signing-configs.json5
 Thumbs.db
 *.swp
 *~
+
+# Packages, native artifacts and local verification caches
+*.hap
+*.app
+*.hqf
+*.hsp
+*.har
+*.exe
+*.pdb
+__pycache__/
+*.py[cod]
+.pytest_cache/

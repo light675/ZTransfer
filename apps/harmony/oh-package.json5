@@ -1,7 +1,7 @@
 {
   "modelVersion": "6.0.0",
   "name": "ztransfer",
-  "version": "0.1.0",
+  "version": "0.8.8",
   "description": "ZTransfer HarmonyOS NEXT native client (ArkTS + ArkUI)",
   "dependencies": {},
   "devDependencies": {}

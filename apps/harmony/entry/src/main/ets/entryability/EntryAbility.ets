@@ -3,6 +3,8 @@
 
 import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
+import { bindTransferWindow } from '../model/TransferScreen';
+import { acceptedShare } from '../storage/ShareGuard';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 
 const LOG_DOMAIN = 0x5A54;
@@ -11,16 +13,18 @@ const LOG_TAG = 'ZTransferEntry';
 export default class EntryAbility extends UIAbility {
   private collectSharedUris(want: Want): void {
     const uris: string[] = [];
-    if (want.uri && want.uri.length > 0) {
+    if (want.uri && acceptedShare(want.uri)) {
       uris.push(want.uri);
     }
     if (want.parameters) {
       const streamParam = want.parameters['ability.params.stream'];
-      if (Array.isArray(streamParam)) {
+      if (typeof streamParam === 'string' && acceptedShare(streamParam) && uris.indexOf(streamParam) < 0) {
+        uris.push(streamParam);
+      } else if (Array.isArray(streamParam)) {
         const list = streamParam as string[];
-        for (let i = 0; i < list.length; i++) {
+        for (let i = 0; i < list.length && i < 50 && uris.length < 50; i++) {
           const item: string = list[i];
-          if (typeof item === 'string' && item.length > 0 && uris.indexOf(item) < 0) {
+          if (typeof item === 'string' && acceptedShare(item) && uris.indexOf(item) < 0) {
             uris.push(item);
           }
         }
@@ -43,10 +47,19 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
+    try {
+      bindTransferWindow(windowStage.getMainWindowSync());
+    } catch {
+      bindTransferWindow();
+    }
     windowStage.loadContent('pages/Index', (err) => {
       if (err.code) {
         hilog.error(LOG_DOMAIN, LOG_TAG, 'Failed to load Index page: %{public}d', err.code);
       }
     });
+  }
+
+  onWindowStageDestroy(): void {
+    bindTransferWindow();
   }
 }

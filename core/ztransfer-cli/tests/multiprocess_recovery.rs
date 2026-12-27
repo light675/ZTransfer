@@ -722,7 +722,7 @@ fn test_multiprocess_disk_full_and_corrupted_temp_recovery() {
     assert_eq!(resumed["final_sha256"].as_str().unwrap(), expected_sha);
     srv2.kill_and_wait();
 
-    // 2) Corrupted temp file caught at finalize and NEVER delivered!
+    // 2) Corruption must be reported and must never deliver an invalid file.
     let src2 = h.dir.path().join("corrupt_me.bin");
     std::fs::write(&src2, deterministic_bytes(4 * 16 * 1024, 73)).unwrap();
     let srv3 = h.spawn_server("r3", Some("after_db_commit_before_ack:1"));
@@ -784,14 +784,55 @@ fn test_multiprocess_disk_full_and_corrupted_temp_recovery() {
         "corrupted temp file must NOT be marked successful"
     );
     assert!(!h.server_recv.join("corrupt_me.bin").exists());
+    // The next attempt must reuse intact chunk 1 and fetch only 0, 2, 3.
+    let repaired = run_cli_raw(&[
+        "send",
+        "--server-addr",
+        &srv4.addr,
+        "--identity-file",
+        h.client_id_file.to_str().unwrap(),
+        "--db",
+        h.client_db.to_str().unwrap(),
+        "--peer-fingerprint",
+        &h.server_fp,
+        "--source-file",
+        src2.to_str().unwrap(),
+        "--relative-path",
+        "corrupt_me.bin",
+        "--transfer-id",
+        "tx-corrupt-1",
+        "--chunk-size",
+        "16384",
+    ]);
     srv4.kill_and_wait();
+    assert!(
+        repaired.status.success(),
+        "retry after reporting disk corruption failed: {}",
+        String::from_utf8_lossy(&repaired.stderr)
+    );
+    let report: Value = serde_json::from_slice(&repaired.stdout).unwrap();
+    assert_eq!(report["chunks_skipped_committed"], 1);
+    assert_eq!(report["chunks_transferred"], 3);
+    assert_eq!(
+        std::fs::read(&src2).unwrap(),
+        std::fs::read(h.server_recv.join("corrupt_me.bin")).unwrap()
+    );
 }
 
 #[test]
 fn test_multiprocess_pull_crash_recovery() {
+    exercise_crashed_pull(16 * 1024);
+}
+
+#[test]
+fn test_multiprocess_pull_window_crash_recovery() {
+    exercise_crashed_pull(5 * 1024 * 1024);
+}
+
+fn exercise_crashed_pull(chunk: usize) {
     let h = MultiProcHarness::new();
     let src = h.dir.path().join("pull_resume.bin");
-    std::fs::write(&src, deterministic_bytes(7 * 16 * 1024, 83)).unwrap();
+    std::fs::write(&src, deterministic_bytes(7 * chunk, 83)).unwrap();
     let expected_sha = h.hash_file(&src);
 
     run_cli_json(&[
@@ -809,7 +850,7 @@ fn test_multiprocess_pull_crash_recovery() {
         "--transfer-id",
         "tx-pull-crash",
         "--chunk-size",
-        "16384",
+        &chunk.to_string(),
     ]);
 
     let srv = h.spawn_server("rp1", None);

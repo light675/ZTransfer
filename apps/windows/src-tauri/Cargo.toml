@@ -1,6 +1,6 @@
 [package]
 name = "ztransfer-windows"
-version = "0.2.0"
+version = "0.8.8"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["ZTransfer Contributors"]
@@ -19,8 +19,15 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ztransfer-core = { path = "../../../core/ztransfer-core" }
 
+# Bluetooth remains opt-in. User-started temporary Wi-Fi uses the same
+# Windows bindings already locked for the desktop build.
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+radio-prototype = ["dep:windows"]
+
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.58", features = [
+windows = { version = "0.58", optional = true, features = [
     "Devices_Bluetooth",
     "Devices_Bluetooth_Advertisement",
     "Devices_Bluetooth_GenericAttributeProfile",
@@ -28,6 +35,13 @@ windows = { version = "0.58", features = [
     "Foundation_Collections",
     "Storage_Streams",
 ] }
+windows-hotspot = { package="windows", version = "0.62", features = [
+    "Devices_WiFiDirect",
+    "Devices_Enumeration",
+    "Security_Credentials",
+    "Win32_System_WinRT",
+] }
+windows-future = "0.3"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_WiFi",

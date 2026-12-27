@@ -263,7 +263,7 @@ async fn test_spake2_wrong_pin_lockout_and_mitm_cert_binding() {
 }
 
 #[tokio::test]
-async fn test_three_tier_visibility_and_lan_discovery() {
+async fn test_three_tier_visibility_rules() {
     let now = now_unix_secs();
     let shared_secret = [42u8; 32];
     let trusted_peer = PairedPeer {
@@ -345,6 +345,18 @@ async fn test_three_tier_visibility_and_lan_discovery() {
     assert!(!pub_view.trusted);
     assert_eq!(pub_view.nickname, "PublicPC");
 
+    assert!(evaluate_beacon(
+        &public_beacon,
+        "203.0.113.20".parse().unwrap(),
+        "ephem2",
+        &[],
+        now
+    )
+    .is_none());
+}
+
+#[tokio::test]
+async fn test_three_tier_visibility_and_lan_discovery() {
     // 4) Live loopback UDP multicast discovery between two services!
     let dir = TempDir::new().unwrap();
     let store_a = StateStore::open(&dir.path().join("a.db")).unwrap();
@@ -573,4 +585,89 @@ fn test_adaptive_compressor_three_tier_decisions() {
     let enc_txt = txt_comp.encode(&highly_compressible_log(128 * 1024), Some(50_000_000.0));
     assert_eq!(enc_txt.algo, CompressionAlgo::Zstd);
     assert!(enc_txt.wire_bytes.len() < 16 * 1024);
+}
+
+#[tokio::test]
+async fn test_qr_code_auth_one_click_transfer_and_replay_rejection() {
+    let dir = TempDir::new().unwrap();
+    let pc_data = dir.path().join("pc_data");
+    let pc_recv = dir.path().join("pc_recv");
+    let phone_data = dir.path().join("phone_data");
+    let phone_recv = dir.path().join("phone_recv");
+
+    let pc = ztransfer_core::engine::ZTransferEngine::start(
+        pc_data,
+        pc_recv.clone(),
+        "Win-PC".into(),
+        0,
+    )
+    .await
+    .unwrap();
+    let phone = ztransfer_core::engine::ZTransferEngine::start(
+        phone_data,
+        phone_recv,
+        "Harmony-Phone".into(),
+        0,
+    )
+    .await
+    .unwrap();
+
+    // Generate QR offer on PC and ensure loopback address is included for deterministic local test.
+    let mut offer = pc.generate_qr_pairing(Some(300), true);
+    let parsed_orig = ztransfer_core::qr_pair::parse_qr_uri(&offer.qr_uri).unwrap();
+    offer.qr_uri = ztransfer_core::qr_pair::encode_qr_uri(
+        &parsed_orig.responder_fingerprint,
+        &parsed_orig.token_hex,
+        parsed_orig.port,
+        &["127.0.0.1".to_string()],
+        &parsed_orig.nickname,
+        parsed_orig.expires_at_unix,
+    );
+
+    // Prepare a test file on Phone
+    let src_file = dir.path().join("qr_photo.bin");
+    let payload = deterministic_random(256 * 1024, 42);
+    std::fs::write(&src_file, &payload).unwrap();
+    let (_, expected_sha) = compute_file_sha256(&src_file).unwrap();
+
+    // Phone scans QR -> authenticates via pinned mTLS 1.3 and immediately kicks off transfer!
+    let res = phone
+        .connect_via_qr(&offer.qr_uri, vec![src_file.clone()], true)
+        .await
+        .expect("QR auth and one-click send should succeed");
+    assert_eq!(res.peer_fingerprint, pc.identity.fingerprint);
+    assert_eq!(res.peer_nickname, "Win-PC");
+    assert!(res.trusted);
+    assert!(res.batch_id.is_some());
+
+    // Replay of the exact same QR URI must be rejected immediately!
+    let replay = phone.connect_via_qr(&offer.qr_uri, vec![], true).await;
+    assert!(replay.is_err(), "replaying single-use QR token must fail");
+
+    // PC approves incoming transfer request (or auto-accept if enabled) and verifies file arrives intact.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let snap = pc.state_snapshot();
+        for req in &snap.pending_incoming_transfers {
+            pc.decide_incoming_transfer(&req.request_id, true);
+        }
+        let dest = pc_recv.join("qr_photo.bin");
+        if dest.is_file() {
+            let (_, actual_sha) = compute_file_sha256(&dest).unwrap();
+            if actual_sha == expected_sha {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for QR one-click transfer to complete; pc_pending={:?}, pc_tx={:?}, phone_tx={:?}",
+            snap.pending_incoming_transfers,
+            snap.transfers,
+            phone.state_snapshot().transfers
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    phone.shutdown().await;
+    pc.shutdown().await;
 }
