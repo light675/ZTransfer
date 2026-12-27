@@ -48,7 +48,7 @@ def save(path, data):
 
 def prepare(simulate_hotspot=False):
     app = load("AppScope/app.json5")
-    if app["app"]["bundleName"] != BUNDLE.removesuffix(".lab"):
+    if app["app"]["bundleName"] != "com.light675.ztransfer":
         raise ValueError("Unexpected production bundle identifier")
     app["app"]["bundleName"] = BUNDLE
     # Never copy local signing configuration to the test build directory.

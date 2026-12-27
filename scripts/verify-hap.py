@@ -1,6 +1,6 @@
 # Copyright 2026 ZTransfer Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""Check an assembled local debug HAP against BOTH built Rust libraries.
+"""Verify local debug HAPs or the APP and symbols prepared for cloud signing.
 
 Strip removes symbols and changes the ELF header. Compare every allocated
 section (including executable code and read-only strings), not file size.
@@ -8,6 +8,7 @@ No device access. Does not read or modify the project's signing config.
 """
 import argparse
 import hashlib
+import io
 import json
 from pathlib import Path
 import struct
@@ -16,7 +17,8 @@ import tempfile
 import zipfile
 
 ABIS = {"arm64-v8a": 183, "x86_64": 62}
-BUNDLE = "org.ztransfer.harmony"
+LOCAL_BUNDLE = "org.ztransfer.harmony"
+STORE_BUNDLE = "com.light675.ztransfer"
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -71,13 +73,17 @@ def verify_release(project, app, abc):
     return f"ZTBridge/{version}/v1".encode("ascii")
 
 
-def verify_contents(project, hap):
+def verify_contents(project, hap, *, symbols=None):
+    release = symbols is not None
+    expected_bundle = STORE_BUNDLE if release else LOCAL_BUNDLE
     config = json.loads((project / "AppScope/app.json5").read_text(encoding="utf-8"))["app"]
     with zipfile.ZipFile(hap) as z:
         manifest = json.loads(read_member(z, "module.json"))
         app = manifest["app"]
-        require(app["bundleName"] == config["bundleName"] == BUNDLE and app["debug"] is True,
-                "Expected the ZTransfer debug bundle")
+        require(config["bundleName"] == STORE_BUNDLE, "AppScope must use the registered bundle")
+        require(app["bundleName"] == expected_bundle, "Wrong bundle for this product")
+        require(app["debug"] is (not release) and app["buildMode"] == ("release" if release else "debug"),
+                "Wrong build mode for this product")
         for field in ("versionCode", "versionName"):
             require(app[field] == config[field], "Version mismatch for " + field)
         abc = read_member(z, "ets/modules.abc")
@@ -89,19 +95,37 @@ def verify_contents(project, hap):
             require({"ohos.permission.INTERNET", "ohos.permission.GET_WIFI_INFO",
                      "ohos.permission.SET_WIFI_INFO"} <= permissions, "Missing Wi-Fi capability")
             require(b"createGroup" in abc and b"connectToCandidateConfigWithUserAction" in abc,
-                    "Expected the system Wi-Fi adapter in the debug application")
+                    "Expected the system Wi-Fi adapter in the application")
         marker = verify_release(project, app, abc) if app["versionCode"] >= 1000804 else None
         code_digest = hashlib.sha256(abc).digest()
         for abi, machine in ABIS.items():
             name = f"libs/{abi}/libztransfer_napi.so"
-            built = (project / "entry" / name).read_bytes()
+            built = (read_member(symbols, f"entry/{abi}/libztransfer_napi.so") if release
+                     else (project / "entry" / name).read_bytes())
             packaged = read_member(z, name)
             if marker is not None:
                 require(marker in packaged, f"Stale native build for {abi}. Rebuild both Rust ABIs.")
             require(allocated_sections(built, machine) == allocated_sections(packaged, machine),
                     f"{abi} library does not match the build. Rebuild both Rust ABIs before packaging.")
-        print(BUNDLE, app["versionName"], "arm64-v8a + x86_64 native code verified")
+        print(expected_bundle, app["versionName"], "arm64-v8a + x86_64 native code verified")
         return code_digest
+
+
+def verify_store(project, package):
+    """Check the AppGallery envelope as well as the embedded entry HAP."""
+    symbols = package.parent / "symbol/release/app-symbol.zip"
+    with zipfile.ZipFile(package) as app, zipfile.ZipFile(symbols) as native:
+        require(app.testzip() is None and native.testzip() is None, "Damaged APP or symbols")
+        summary = json.loads(read_member(app, "pack.info"))["summary"]
+        config = json.loads((project / "AppScope/app.json5").read_text("utf-8"))["app"]
+        require(summary["app"]["bundleName"] == STORE_BUNDLE, "Unregistered APP bundle")
+        version = summary["app"]["version"]
+        require(version["code"] == config["versionCode"] and version["name"] == config["versionName"],
+                "APP version does not match AppScope")
+        require([n for n in app.namelist() if n.endswith(".hap")] == ["entry-default.hap"],
+                "Expected exactly one entry HAP")
+        verify_contents(project, io.BytesIO(read_member(app, "entry-default.hap")), symbols=native)
+    print("Release APP and symbols verified. Cloud signing is a separate step.")
 
 
 def verify_signature(sdk, signed):
@@ -116,18 +140,25 @@ def verify_signature(sdk, signed):
                                "-outCertChain", str(chain), "-outProfile", str(profile)],
                               cwd=folder, capture_output=True, timeout=60, check=False)
         require(proc.returncode == 0 and chain.is_file() and chain.stat().st_size > 0
-                and profile.is_file() and BUNDLE.encode() in profile.read_bytes(),
+                and profile.is_file() and LOCAL_BUNDLE.encode() in profile.read_bytes(),
                 "Local verify-app failed or the profile belongs to a different bundle")
     print("Signed debug HAP verified locally. Device authorization must match the local profile.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--signed", action="store_true")
+    shape = parser.add_mutually_exclusive_group()
+    shape.add_argument("--signed", action="store_true")
+    shape.add_argument("--release", action="store_true", help="Verify the default Release APP before upload")
     parser.add_argument("--sdk", type=Path, help="DevEco Studio SDK directory on Windows")
     args = parser.parse_args()
     project = ROOT / "apps/harmony"
-    out = project / "entry/build/default/outputs/default"
+    if args.release:
+        package = project / "build/outputs/default/harmony-default-unsigned.app"
+        verify_store(project, package)
+        print(hashlib.sha256(package.read_bytes()).hexdigest(), package)
+        return
+    out = project / "entry/build/local/outputs/default"
     hap = out / "entry-default-unsigned.hap"
     expected = verify_contents(project, hap)
     if args.signed:

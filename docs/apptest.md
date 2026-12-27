@@ -1,4 +1,4 @@
-# 用 AppTest 邀请用户试用 ZTransfer
+# 准备鸿蒙发布包并用 AppTest 邀请用户试用
 
 如果只想让几位朋友在鸿蒙手机上试用，选 **邀请测试** 和 **外部测试用户群组** 即可。AppTest 分发手机端。测试者还需要一台装有对应版本 Windows 客户端的电脑。请单独提供可信的电脑端获取方式。
 
@@ -8,13 +8,17 @@
 | --- | --- |
 | DevEco Studio 工程目录 | `apps/harmony` |
 | 应用名及设备 | ZTransfer，手机 |
-| 包名 | `org.ztransfer.harmony` |
+| 发布包名 | `com.light675.ztransfer` |
 | 版本 | `0.8.8`，版本号 `1000808` |
 | 产物 | Release 模式的 `.app` |
 
 使用已完成开发者认证、拥有对应应用权限的华为账号。检查开发者中心已有的同包名应用、团队和历史版本。未注册时可在 DevEco 上传流程按提示创建或关联。如果已有相同版本在测或版本号不满足要求，请先核对[版本号规则](https://developer.huawei.com/consumer/cn/doc/app/agc-help-apptest-release-testapp-0000002292711385)。
 
-## 生成并上传测试包
+在[开发者中心](https://developer.huawei.com/consumer/cn/hdc-console#/home/)的“开发者管理 → ID、证书和 Profile → APP ID”中，选择 HarmonyOS，按包名核对应用及团队。已有条目时使用它。遇到 `appId cannot be empty`，请先核对应用是否已经注册，再检查所选安装包的包名与团队。请勿把 APP ID、OAuth 密钥或证书私钥硬编码进客户端。
+
+发布包使用 `default` 产品。用于既有设备的 `local` 调试产品仍使用 `org.ztransfer.harmony`。该名称含有[华为禁止作为独立段的保留字](https://developer.huawei.com/consumer/cn/doc/App/agc-help-create-app-0000002247955506/)，仅供已有本地环境调试。两种包名对应独立应用。旧版的应用内文件、历史和设备信任不会自动迁移，卸载前请先导出需要保留的文件。
+
+## 生成并上传发布包
 
 以下流程适用于支持云签名的 DevEco Studio 26.0.0 及以上版本和华为支持的服务地区。详见[华为发布应用指南](https://developer.huawei.com/consumer/cn/doc/harmonyOS-guides/ide-publish-app/)。
 
@@ -29,8 +33,8 @@
    pwsh -File scripts/build-harmony-rust-napi.ps1 -Abi all -SdkRoot "$env:DEVECO_HOME\sdk"
    ```
 
-2. 用 DevEco Studio 打开 `apps/harmony`，同步工程，在 Build 菜单的 Build Hap(s)/APP(s) 下选 Build APP(s)。选 Release 模式，检查生成的 `.app`。不要选择日常 USB 调试使用的 `.hap`，也不要用模拟器的 `.lab` 包。
-3. 打开 **Build → Upload Product**。登录后核对账号和团队，选本次 `.app`，点 **Distribute App → Testing Only**。该路径会使用云管理证书和 Profile 重新签名，并上传符号表。核对包名、设备和语言，按向导上传，在开发者中心确认包检测通过。请勿将未签名包直接发给测试者安装。
+2. 用 DevEco Studio 打开 `apps/harmony`，同步工程，选择产品 `default` 和 Release 模式。在 Build 菜单的 Build Hap(s)/APP(s) 下选 Build APP(s)。可从仓库根目录运行 `python -B scripts/verify-hap.py --release`，核对外层 APP、内层 HAP、版本和两种 ABI 的符号文件。不要选择日常 USB 调试使用的 `.hap`，也不要用模拟器的 `.lab` 包。
+3. 打开 **Build → Upload Product**。登录后核对账号和团队，选 `build/outputs/default/harmony-default-unsigned.app`，核对显示的包名为 `com.light675.ztransfer`。点击 **Distribute App → AppGallery Connect** 用于测试和发布。仅供测试也可选 Testing Only。两种路径都会使用云管理证书和 Profile 重新签名并上传符号表。上传后仍需在开发者中心单独提交测试或上架审核。核对包名、设备和语言，按向导上传，在开发者中心确认包检测通过。请勿将未签名包直接发给测试者安装。
 
 ## 只发布邀请测试
 

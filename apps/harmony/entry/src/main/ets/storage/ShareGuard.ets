@@ -12,8 +12,9 @@ export function acceptedShare(uri: string): boolean {
     return false;
   }
   const source = uri.substring(7, split).toLowerCase();
-  if (!/^[a-z0-9._-]+$/.test(source) || source === 'org.ztransfer.harmony' ||
-    source === 'org.ztransfer.harmony.lab' || source === '.' || source === '..') {
+  if (!/^[a-z0-9._-]+$/.test(source) || source === '.' || source === '..' ||
+    source === 'com.light675.ztransfer' || source === 'org.ztransfer.harmony' ||
+    source === 'org.ztransfer.harmony.lab') {
     return false;
   }
   try {

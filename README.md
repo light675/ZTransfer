@@ -39,6 +39,8 @@ pwsh -File scripts/build-harmony-debug.ps1 -DevEcoHome $env:DEVECO_HOME -Python 
 pwsh -File scripts/build-emulator.ps1 -DevEcoHome $env:DEVECO_HOME -Offline
 ```
 
+鸿蒙发布使用 `default` 产品（`com.light675.ztransfer`）。本地调试脚本选用 `local` 产品保留旧调试身份。发布前运行 `python -B scripts/verify-hap.py --release`，详见[上传步骤](docs/apptest.md)。
+
 手机调试包、模拟器往返测试、故障注入、吞吐对照和执行范围见 [测试手册](tests/README.md)。本地签名配置、设备授权文件、应用数据和测试产物禁止提交到仓库。
 
 ## 构建范围

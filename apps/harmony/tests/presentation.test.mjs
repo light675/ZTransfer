@@ -87,6 +87,7 @@ test('系统选取和分享只接受带来源的文件 URI', async () => {
   for (const uri of ['file:///root', 'file://./x', 'file://docs//proc/self/status',
     'file://docs/dev/zero', 'file://docs/dir/%2e%2e/x', 'file://docs/%00', 'file://docs/a%5Cb',
     'file://docs/bad%', 'file://org.ztransfer.harmony/data/q', 'file://org.ztransfer.harmony.lab/a',
+    'file://com.light675.ztransfer/data/q', 'file://COM.light675.ZTransfer/data/entry',
     'file://docs/%2Ftmp', 'https://example.com/', '/data/other', 'file://docs/a\n', '']) {
     assert.equal(acceptedShare(uri), false, uri);
   }
@@ -106,7 +107,7 @@ test('文件夹交付中的临时计数独立于已确认的文件和字节', ()
 
 test('内部选择只可添加授权根下的正常子项，且不能选择整个根目录或暂存', async () => {
   const { safeName, managedRoot } = await pure('storage/ManagedPaths');
-  const roots = ['/data/priv/Received', '/storage/Users/currentUser/Download/org.ztransfer.harmony'];
+  const roots = ['/data/priv/Received', '/storage/Users/currentUser/Download/com.light675.ztransfer'];
   for (const root of roots) {
     for (const good of ['目录/附件.zip', '空文件夹', '项目 v2/test.pdf', '小数 1.0%']) {
       assert.equal(managedRoot(root + '/' + good, roots), root);

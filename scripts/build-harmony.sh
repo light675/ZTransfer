@@ -64,7 +64,7 @@ ohpm install
 marker="$(mktemp)"
 trap 'rm -f "$marker"' EXIT
 
-hvigorw assembleHap --mode module -p product=default -p buildMode=debug --no-daemon
+hvigorw assembleHap --mode module -p product=local -p buildMode=debug --no-daemon
 
 echo "=== Freshly Generated HAP SHA-256 ==="
 FOUND="$(find . -type f -name '*.hap' -path '*/build/*' -newer "$marker")"

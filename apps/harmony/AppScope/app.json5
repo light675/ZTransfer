@@ -1,6 +1,6 @@
 {
   "app": {
-    "bundleName": "org.ztransfer.harmony",
+    "bundleName": "com.light675.ztransfer",
     "vendor": "ztransfer",
     "versionCode": 1000808,
     "versionName": "0.8.8",

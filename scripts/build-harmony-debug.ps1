@@ -1,6 +1,6 @@
 # Copyright 2026 ZTransfer Contributors
 # SPDX-License-Identifier: Apache-2.0
-# Refresh both native libraries, assemble the regular app and verify its contents.
+# Refresh both native libraries and keep the existing local debug identity.
 # This script does not access connected devices or create signing credentials.
 [CmdletBinding()]
 param(
@@ -44,7 +44,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Native build failed" }
     Set-Location -LiteralPath (Join-Path $Root "apps\harmony")
     Invoke-ZTransferBuildTool $Ohpm @("install")
-    Invoke-ZTransferBuildTool $Hvigor @("assembleHap", "--mode", "module", "-p", "product=default",
+    Invoke-ZTransferBuildTool $Hvigor @("assembleHap", "--mode", "module", "-p", "product=local",
         "-p", "buildMode=debug", "--no-daemon")
     $Checks = @("-I", "-B", "-X", "utf8", (Join-Path $PSScriptRoot "verify-hap.py"))
     if ($Signed) { $Checks += "--signed", "--sdk", $env:DEVECO_SDK_HOME }

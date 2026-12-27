@@ -82,7 +82,11 @@ pwsh -File scripts/build-harmony-debug.ps1 -DevEcoHome $env:DEVECO_HOME -Python 
 
 该命令重建两种 ABI，执行 ohpm、Hvigor 和 `scripts/verify-hap.py`。同一工具还会核对 HAP 内的原生库与本次编译结果，检查签名包和未签名包的 ArkTS 代码是否一致。无本机签名配置时去掉 `-Signed`，仅检查未签名包。离线选项只限制 Cargo，不安装应用。
 
-核对产物时间、包名 `org.ztransfer.harmony`、版本号、两种 ABI 和摘要。用本机 SDK 签名工具执行 `verify-app` 判定签名，产物名或上次签名文件不能证明本次签名成功。安装、运行及无线验收由设备所有者进行，详见 [真机测试](../docs/real-device-test-plan.md)。
+脚本选择 `local` 产品。核对 `entry/build/local/outputs/default` 下的产物时间、调试包名 `org.ztransfer.harmony`、版本号、两种 ABI 和摘要。用本机 SDK 签名工具执行 `verify-app` 判定签名，产物名或上次签名文件不能证明本次签名成功。安装、运行及无线验收由设备所有者进行，详见 [真机测试](../docs/real-device-test-plan.md)。
+
+## 发布前检查
+
+构建 `default` 产品的 Release APP 后，从工程根目录运行 `python -B scripts/verify-hap.py --release`。脚本检查 `pack.info` 与内层 `module.json` 均使用注册的 `com.light675.ztransfer`，核对版本、构建模式和原生代码。符号表需与本次 APP 一起保存在默认输出目录。检查通过后，按[上传指南](../docs/apptest.md)用 DevEco 云签名。旧调试包与发布包相互独立。
 
 ## 传输核心
 

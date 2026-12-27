@@ -40,6 +40,14 @@ pwsh -File scripts/build-emulator.ps1 -DevEcoHome $env:DEVECO_HOME -Offline -Sim
 
 ## 分发和剩余验证
 
-- 当前手机包名为 `org.ztransfer.harmony`，应用版本 0.8.8，版本号 1000808。调试 HAP、Release APP、Windows 程序和签名材料均不随源码提交。测试包摘要随本地试用目录的 `SHA256.txt` 提供。
+- 应用版本 0.8.8，版本号 1000808。发布包使用 `com.light675.ztransfer`，本地调试保留 `org.ztransfer.harmony`，模拟器包名保持独立。调试 HAP、Release APP、Windows 程序和签名材料均不随源码提交。测试包摘要随本地试用目录的 `SHA256.txt` 提供。
 - 构建工具提示 entry 模块的版本格式和相册写入 API 的权限。保存到相册使用系统 SaveButton 成功回调，在用户操作后取得临时授权。没有新增常驻相册写入权限。仍需在分发包上复核相册保存及平台包检测。
 - 下一步按 [AppTest 邀请流程](apptest.md)核对应用身份和包检测结果。按[真机测试计划](real-device-test-plan.md)分别验收同网、自动加入和手动建网，再测锁屏、休眠、换网及 1、10、50 GB 文件。模拟器数据不用于承诺实际无线速度。
+
+## 发布包名修正
+
+华为注册流程拒绝了旧调试包名中的保留字。将注册成功的包名设为默认值，调试脚本切到独立的 `local` 产品。保留原有调试数据，分享入口同时拒绝三种客户端自身的文件 URI。此次修正由 Codex 完成，未改动传输协议、原生库源码或 Windows 客户端。
+
+- 新增分享输入测试先复现错误，修正后鸿蒙 64 项模型测试通过。隔离构建的 `default` Release APP 与 `local` 未签名调试 HAP 均通过包名、版本、模式和两种 ABI 核对。
+- 执行 `python -B scripts/verify-hap.py --release` 检查上传产物。错误的外层包名、错误的版本和误装入的调试 HAP 均被拒绝。模拟器普通和热点两个工程的包名及无签名配置已核对。
+- 以上构建未使用生产证书，未覆盖手机。已安装版本与此前真机安装记录均属于本地调试包。新发布包的云签名、上传和 AppTest 设备验收需要单独确认。
